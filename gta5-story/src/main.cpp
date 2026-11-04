@@ -8,6 +8,7 @@
 #include <fstream>
 #include <cmath>
 #include <algorithm>
+#include <deque>
 #include "main.h"
 #include "natives.h"
 #include "json.hpp"
@@ -25,6 +26,28 @@ static Ped companion = 0;
 static std::string mode = "follow";
 static Vector3 destination{};
 static bool enabled = true;
+static ULONGLONG climbUntil = 0;
+struct SpeedSample { ULONGLONG at; int kmh; bool inVehicle; };
+static std::deque<SpeedSample> speedHistory;
+static void recordSpeed(ULONGLONG now, int kmh, bool inVehicle) {
+    // A pause/loading gap is not a continuous driving record.
+    if (!speedHistory.empty() && now-speedHistory.back().at>5000) speedHistory.clear();
+    while (!speedHistory.empty() && now-speedHistory.front().at>180000) speedHistory.pop_front();
+    if (speedHistory.empty() || now-speedHistory.back().at>=1000)
+        speedHistory.push_back({now,kmh,inVehicle});
+}
+static json speedTimeline(ULONGLONG now) {
+    json samples=json::array();
+    int peak=0, total=0;
+    for (const auto& s:speedHistory) {
+        samples.push_back({{"seconds_ago",(now-s.at)/1000.0},{"kmh",s.kmh},{"in_vehicle",s.inVehicle}});
+        peak=std::max(peak,s.kmh); total+=s.kmh;
+    }
+    return {{"unit","km/h"},{"order","oldest_to_newest"},{"samples",samples},
+        {"span_sec",speedHistory.empty()?0.0:(now-speedHistory.front().at)/1000.0},
+        {"peak_kmh",peak},{"mean_kmh",speedHistory.empty()?0.0:double(total)/speedHistory.size()},
+        {"interpretation","最近180秒实际采样，均速/峰值含步行，请按in_vehicle区分；根据序列判断加减速和持续高速，不要仅凭当前速度评价，也不要推断未记录时段。"}};
+}
 static char* str(const std::string& s) { return const_cast<char*>(s.c_str()); }
 static void log(const std::string& s) {
     std::ofstream f("GameBuddyStory.log", std::ios::app);
@@ -91,6 +114,7 @@ static DWORD WINAPI httpWorker(void*) {
 static void removeCompanion() {
     if (companion && ENTITY::DOES_ENTITY_EXIST(companion)) PED::DELETE_PED(&companion);
     companion = 0;
+    climbUntil = 0;
     std::lock_guard<std::mutex> guard(bridgeMutex);
     bridgeActive = false; ++epoch;
     responseCommands = pendingEvents = json::array();
@@ -147,6 +171,12 @@ static void execute(const json& c, Ped player) {
     if (!c.is_object()) return;
     std::string action = c.value("action", "");
     if (action=="recall" || action=="spawn" || action=="respawn") recallCompanion(player);
+    else if (action=="climb") {
+        if (PED::IS_PED_IN_ANY_VEHICLE(companion,false) || GetTickCount64()<climbUntil) return;
+        AI::TASK_CLIMB(companion,true);
+        climbUntil=GetTickCount64()+3000;
+        mode="follow";
+    }
     else if (action=="follow") mode="follow";
     else if (action=="stop") { mode="stop"; AI::CLEAR_PED_TASKS(companion); AI::TASK_STAND_STILL(companion,-1); }
     else if (action=="wander") { mode="wander"; AI::TASK_WANDER_STANDARD(companion,10,10); }
@@ -182,13 +212,17 @@ static void execute(const json& c, Ped player) {
 
 static json snapshot(Ped player) {
     auto p=ENTITY::GET_ENTITY_COORDS(player,true), q=ENTITY::GET_ENTITY_COORDS(companion,true);
+    auto now=GetTickCount64();
+    int speed=int(ENTITY::GET_ENTITY_SPEED(player)*3.6f);
+    auto v=PED::GET_VEHICLE_PED_IS_IN(player,false);
+    recordSpeed(now,speed,bool(v));
     json state={{"you",{{"pos",position(p)},{"health",ENTITY::GET_ENTITY_HEALTH(player)/2},
-        {"speed",int(ENTITY::GET_ENTITY_SPEED(player)*3.6f)},{"wanted",PLAYER::GET_PLAYER_WANTED_LEVEL(PLAYER::PLAYER_ID())}}},
+        {"speed",speed},{"speed_history",speedTimeline(now)},{"wanted",PLAYER::GET_PLAYER_WANTED_LEVEL(PLAYER::PLAYER_ID())}}},
         {"ped",{{"pos",position(q)},{"health",ENTITY::GET_ENTITY_HEALTH(companion)/2},{"dist",distance(p,q)},{"mode",mode},
             {"in_vehicle",bool(PED::IS_PED_IN_ANY_VEHICLE(companion,false))}}},
         {"context",{{"source","gta5-story"},{"game","GTA5 Legacy story mode"},
+            {"climb_help","支持动：[{\"action\":\"climb\"}]，在人物靠近可攀爬矮墙/栏杆时尝试翻越；不是穿墙，不能翻任意高墙，动作是否成功以之后状态为准。"},
             {"zone",ZONE::GET_NAME_OF_ZONE(p.x,p.y,p.z)}, {"mission",bool(GAMEPLAY::GET_MISSION_FLAG())}}}};
-    auto v=PED::GET_VEHICLE_PED_IS_IN(player,false);
     if (v) state["you"]["in_vehicle"]=VEHICLE::GET_DISPLAY_NAME_FROM_VEHICLE_MODEL(ENTITY::GET_ENTITY_MODEL(v));
     Hash street=0,crossing=0; PATHFIND::GET_STREET_NAME_AT_COORD(p.x,p.y,p.z,&street,&crossing);
     state["context"]["street"]=UI::GET_STREET_NAME_FROM_HASH_KEY(street);
@@ -229,12 +263,13 @@ static void ScriptMain() {
             || ENTITY::IS_ENTITY_DEAD(player) || CUTSCENE::IS_CUTSCENE_ACTIVE()
             || STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS();
         if (suspended || player!=lastPlayer) {
+            speedHistory.clear();
             if (companion) removeCompanion();
             lastPlayer=player; lastHealth=0; readyAt=GetTickCount64()+3000;
             continue;
         }
         int key=keyRequest.exchange(0);
-        if (key==VK_F11) { enabled=!enabled; removeCompanion(); log(enabled?"Enabled":"Disabled"); }
+        if (key==VK_F11) { enabled=!enabled; speedHistory.clear(); removeCompanion(); log(enabled?"Enabled":"Disabled"); }
         if (key==VK_F10) { enabled=true; readyAt=0; recallCompanion(player); }
         if (!enabled || GetTickCount64()<readyAt) continue;
         if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion) || ENTITY::IS_ENTITY_DEAD(companion)) {
@@ -247,7 +282,7 @@ static void ScriptMain() {
         if (GetTickCount64()-lastTick<1000) continue;
         lastTick=GetTickCount64();
         auto p=ENTITY::GET_ENTITY_COORDS(player,true), q=ENTITY::GET_ENTITY_COORDS(companion,true);
-        if (mode=="follow" && !PED::IS_PED_IN_ANY_VEHICLE(companion,true)) {
+        if (mode=="follow" && GetTickCount64()>=climbUntil && !PED::IS_PED_IN_ANY_VEHICLE(companion,true)) {
             if (distance(p,q)>60 && !GAMEPLAY::GET_MISSION_FLAG()) {
                 auto nearby=ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(player,1.5f,1.5f,0);
                 ENTITY::SET_ENTITY_COORDS(companion,nearby.x,nearby.y,nearby.z,false,false,false,true);

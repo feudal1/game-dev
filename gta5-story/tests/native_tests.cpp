@@ -10,6 +10,7 @@ static UINT64 result[8]{};
 static int freeSeats = 7, selectedSeat = -99, enterCalls = 0;
 static bool waypointActive = false, waypointExists = true;
 static int teleports = 0;
+static int climbs = 0;
 static bool mission = false;
 void nativeInit(UINT64 hash) { currentHash=hash; args.clear(); }
 void nativePush64(UINT64 value) { args.push_back(value); }
@@ -17,6 +18,7 @@ PUINT64 nativeCall() {
     std::fill(std::begin(result),std::end(result),0);
     if (currentHash==0xA33CDCCDA663159E) result[0]=mission;
     if (currentHash==0x06843DA7060A026B) ++teleports;
+    if (currentHash==0x89D9FCC2435112F1) { assert(args.at(0)==9 && args.at(1)==1); ++climbs; }
     if (currentHash==0x9A9112A0FE9A4713) result[0]=100; // player's current vehicle
     if (currentHash==0xA7C4F2C6E744A550) result[0]=3; // passenger count
     if (currentHash==0x22AC59A870E6A669) result[0]=(freeSeats & (1 << int(args.at(1)))) ? 1:0;
@@ -42,7 +44,20 @@ void keyboardHandlerUnregister(KeyboardHandler) {}
 int worldGetAllVehicles(int*,int) { return 0; }
 
 int main(int argc,char** argv) {
+    recordSpeed(1000,120,true); recordSpeed(1500,999,true);
+    recordSpeed(2000,60,true); recordSpeed(3000,0,false);
+    auto history=speedTimeline(3000);
+    assert(history["samples"].size()==3);
+    assert(history["peak_kmh"]==120 && history["mean_kmh"]==60);
+    assert(history["samples"][0]["seconds_ago"]==2);
+    assert(history["samples"][2]["in_vehicle"]==false);
+    for (ULONGLONG t=4000;t<=183000;t+=1000) recordSpeed(t,80,true);
+    assert(speedHistory.size()==181 && speedHistory.front().at==3000);
+    recordSpeed(190000,10,true); assert(speedHistory.size()==1);
+    speedHistory.clear();
     companion=9;
+    execute({{"action","climb"}},1); assert(climbs==1 && mode=="follow");
+    execute({{"action","climb"}},1); assert(climbs==1);
     assert(snapshot(1)["context"]["waypoint"].is_null());
     waypointActive=true;
     auto mapState=snapshot(1);
