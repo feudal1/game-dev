@@ -13,10 +13,15 @@ static int teleports = 0, vehicleSpawns = 0, groundSpawns = 0;
 static bool playerInVehicle = true;
 static int climbs = 0;
 static bool mission = false;
+static bool attacker = false, visible = true;
+static int shots = 0;
 void nativeInit(UINT64 hash) { currentHash=hash; args.clear(); }
 void nativePush64(UINT64 value) { args.push_back(value); }
 PUINT64 nativeCall() {
     std::fill(std::begin(result),std::end(result),0);
+    if (currentHash==0x4859F1FC66A6278E) result[0]=attacker;
+    if (currentHash==0xFCDFF7B72D23A1AC) result[0]=visible;
+    if (currentHash==0x08DA95E8298AE772) { assert(args.at(0)==9 && args.at(1)==20 && args.at(2)==3000); ++shots; }
     if (currentHash==0x35B9E0803292B641 || currentHash==0xC0296A2EDF545E92 || currentHash==0x98A4EB5D89A0C952) result[0]=1;
     if (currentHash==0x7DD959874C1FD534) {
         assert(args.at(0)==100 && int(args.at(3))>=0);
@@ -50,6 +55,7 @@ void scriptUnregister(HMODULE) {}
 void keyboardHandlerRegister(KeyboardHandler) {}
 void keyboardHandlerUnregister(KeyboardHandler) {}
 int worldGetAllVehicles(int*,int) { return 0; }
+int worldGetAllPeds(int* peds,int) { peds[0]=1; peds[1]=9; peds[2]=20; return 3; }
 
 int main(int argc,char** argv) {
     recordSpeed(1000,120,true); recordSpeed(1500,999,true);
@@ -73,6 +79,13 @@ int main(int argc,char** argv) {
     spawnCompanion(1); assert(companion==9 && groundSpawns==1);
     playerInVehicle=true; freeSeats=7;
     companion=9;
+    execute({{"action","shoot"}},1); assert(shots==0);
+    attacker=true; visible=false;
+    execute({{"action","shoot"}},1); assert(shots==0);
+    visible=true;
+    execute({{"action","shoot"}},1); assert(shots==1 && mode=="shoot");
+    execute({{"action","stop"}},1); assert(mode=="stop");
+    attacker=false;
     assert(snapshot(1)["context"]["cutscene"]==false);
     cutsceneActive=true;
     companion=0;

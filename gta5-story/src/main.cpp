@@ -29,6 +29,7 @@ static Vector3 destination{};
 static bool enabled = true;
 static bool cutscenePaused = false;
 static ULONGLONG climbUntil = 0;
+static ULONGLONG shootUntil = 0;
 struct SpeedSample { ULONGLONG at; int kmh; bool inVehicle; };
 static std::deque<SpeedSample> speedHistory;
 static void recordSpeed(ULONGLONG now, int kmh, bool inVehicle) {
@@ -206,7 +207,25 @@ static void execute(const json& c, Ped player) {
         climbUntil=GetTickCount64()+3000;
         mode="follow";
     }
-    else if (action=="follow") mode="follow";
+    else if (action=="shoot") {
+        if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion) || PED::IS_PED_IN_ANY_VEHICLE(companion,false)) return;
+        Ped peds[128]; int count=worldGetAllPeds(peds,128);
+        Ped target=0; float best=60;
+        auto origin=ENTITY::GET_ENTITY_COORDS(companion,true);
+        for (int i=0;i<count;++i) {
+            Ped candidate=peds[i];
+            if (!candidate || candidate==player || candidate==companion || ENTITY::IS_ENTITY_DEAD(candidate)) continue;
+            if (!PED::IS_PED_IN_COMBAT(candidate,player) && !PED::IS_PED_IN_COMBAT(candidate,companion)) continue;
+            float d=distance(origin,ENTITY::GET_ENTITY_COORDS(candidate,true));
+            if (d<best && ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY(companion,candidate,17)) { best=d; target=candidate; }
+        }
+        if (!target) { log("Shoot rejected: no visible attacker within 60m"); return; }
+        WEAPON::GIVE_WEAPON_TO_PED(companion,GAMEPLAY::GET_HASH_KEY(str("WEAPON_PISTOL")),60,false,true);
+        AI::TASK_SHOOT_AT_ENTITY(companion,target,3000,GAMEPLAY::GET_HASH_KEY(str("FIRING_PATTERN_BURST_FIRE_PISTOL")));
+        shootUntil=GetTickCount64()+3000; mode="shoot";
+        log("Shooting at visible attacker");
+    }
+    else if (action=="follow") { if (mode=="shoot") AI::CLEAR_PED_TASKS(companion); mode="follow"; }
     else if (action=="stop") { mode="stop"; AI::CLEAR_PED_TASKS(companion); AI::TASK_STAND_STILL(companion,-1); }
     else if (action=="wander") { mode="wander"; AI::TASK_WANDER_STANDARD(companion,10,10); }
     else if (action=="goto" && c.contains("x") && c.contains("y") && c.contains("z")) {
@@ -251,9 +270,11 @@ static json snapshot(Ped player) {
         {"speed",speed},{"speed_history",speedTimeline(now)},{"wanted",PLAYER::GET_PLAYER_WANTED_LEVEL(PLAYER::PLAYER_ID())}}},
         {"ped",{{"pos",position(q)},{"health",hasCompanion?ENTITY::GET_ENTITY_HEALTH(companion)/2:0},
             {"dist",hasCompanion?distance(p,q):-1},{"mode",hasCompanion?mode:"paused"},
-            {"in_vehicle",hasCompanion && bool(PED::IS_PED_IN_ANY_VEHICLE(companion,false))}}},
+            {"in_vehicle",hasCompanion && bool(PED::IS_PED_IN_ANY_VEHICLE(companion,false))},
+            {"shooting",hasCompanion && bool(PED::IS_PED_SHOOTING(companion))}}},
         {"context",{{"source","gta5-story"},{"game","GTA5 Legacy story mode"},
             {"cutscene",bool(CUTSCENE::IS_CUTSCENE_ACTIVE())},
+            {"shoot_help","shoot: 徒步时向60米内可见且正与玩家/同伴战斗的最近敌人开火3秒；没有目标则拒绝，不接受任意人物目标。ped.shooting表示实际开火状态，指令不代表命中。stop停止，follow恢复跟随。"},
             {"climb_help","支持动：[{\"action\":\"climb\"}]，在人物靠近可攀爬矮墙/栏杆时尝试翻越；不是穿墙，不能翻任意高墙，动作是否成功以之后状态为准。"},
             {"zone",ZONE::GET_NAME_OF_ZONE(p.x,p.y,p.z)}, {"mission",bool(GAMEPLAY::GET_MISSION_FLAG())}}}};
     if (v) state["you"]["in_vehicle"]=VEHICLE::GET_DISPLAY_NAME_FROM_VEHICLE_MODEL(ENTITY::GET_ENTITY_MODEL(v));
@@ -333,6 +354,7 @@ static void ScriptMain() {
         if (GetTickCount64()-lastTick<1000) continue;
         lastTick=GetTickCount64();
         auto p=ENTITY::GET_ENTITY_COORDS(player,true), q=ENTITY::GET_ENTITY_COORDS(companion,true);
+        if (mode=="shoot" && GetTickCount64()>=shootUntil) mode="follow";
         if (mode=="follow" && GetTickCount64()>=climbUntil && !PED::IS_PED_IN_ANY_VEHICLE(companion,true)) {
             if (distance(p,q)>60) {
                 // Wait for the player to come back rather than teleporting after them.
