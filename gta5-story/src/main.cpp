@@ -129,10 +129,25 @@ static Vehicle vehicleFor(Ped player) {
     }
     return found;
 }
+static void recallCompanion(Ped player) {
+    if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion) || ENTITY::IS_ENTITY_DEAD(companion)) {
+        removeCompanion();
+        spawnCompanion(player);
+        return;
+    }
+    mode="follow";
+    // Do not teleport during missions; resume ordinary following instead.
+    if (GAMEPLAY::GET_MISSION_FLAG()) return;
+    AI::CLEAR_PED_TASKS_IMMEDIATELY(companion);
+    auto nearby=ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(player,1.5f,1.5f,0);
+    ENTITY::SET_ENTITY_COORDS(companion,nearby.x,nearby.y,nearby.z,false,false,false,true);
+    log("Companion recalled");
+}
 static void execute(const json& c, Ped player) {
     if (!c.is_object()) return;
     std::string action = c.value("action", "");
-    if (action=="follow") mode="follow";
+    if (action=="recall" || action=="spawn" || action=="respawn") recallCompanion(player);
+    else if (action=="follow") mode="follow";
     else if (action=="stop") { mode="stop"; AI::CLEAR_PED_TASKS(companion); AI::TASK_STAND_STILL(companion,-1); }
     else if (action=="wander") { mode="wander"; AI::TASK_WANDER_STANDARD(companion,10,10); }
     else if (action=="goto" && c.contains("x") && c.contains("y") && c.contains("z")) {
@@ -220,7 +235,7 @@ static void ScriptMain() {
         }
         int key=keyRequest.exchange(0);
         if (key==VK_F11) { enabled=!enabled; removeCompanion(); log(enabled?"Enabled":"Disabled"); }
-        if (key==VK_F10) { enabled=true; mode="follow"; readyAt=0; }
+        if (key==VK_F10) { enabled=true; readyAt=0; recallCompanion(player); }
         if (!enabled || GetTickCount64()<readyAt) continue;
         if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion) || ENTITY::IS_ENTITY_DEAD(companion)) {
             removeCompanion(); spawnCompanion(player); readyAt=GetTickCount64()+5000;

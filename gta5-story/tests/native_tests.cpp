@@ -9,10 +9,14 @@ static std::vector<UINT64> args;
 static UINT64 result[8]{};
 static int freeSeats = 7, selectedSeat = -99, enterCalls = 0;
 static bool waypointActive = false, waypointExists = true;
+static int teleports = 0;
+static bool mission = false;
 void nativeInit(UINT64 hash) { currentHash=hash; args.clear(); }
 void nativePush64(UINT64 value) { args.push_back(value); }
 PUINT64 nativeCall() {
     std::fill(std::begin(result),std::end(result),0);
+    if (currentHash==0xA33CDCCDA663159E) result[0]=mission;
+    if (currentHash==0x06843DA7060A026B) ++teleports;
     if (currentHash==0x9A9112A0FE9A4713) result[0]=100; // player's current vehicle
     if (currentHash==0xA7C4F2C6E744A550) result[0]=3; // passenger count
     if (currentHash==0x22AC59A870E6A669) result[0]=(freeSeats & (1 << int(args.at(1)))) ? 1:0;
@@ -59,6 +63,10 @@ int main(int argc,char** argv) {
     execute({{"action","follow"}},1); assert(mode=="follow");
     execute({{"action","stop"}},1); assert(mode=="stop");
     execute({{"action","wander"}},1); assert(mode=="wander");
+    execute({{"action","recall"}},1); assert(mode=="follow" && teleports==1);
+    mission=true;
+    execute({{"action","recall"}},1); assert(teleports==1);
+    mission=false;
     // Removal invalidates in-flight replies and pending commands.
     responseCommands.push_back({{"action","follow"}}); unsigned before=epoch;
     removeCompanion(); assert(epoch==before+1 && !bridgeActive && responseCommands.empty());
