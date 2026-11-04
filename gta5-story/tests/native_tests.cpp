@@ -8,6 +8,7 @@ static UINT64 currentHash;
 static std::vector<UINT64> args;
 static UINT64 result[8]{};
 static int freeSeats = 7, selectedSeat = -99, enterCalls = 0;
+static bool waypointActive = false, waypointExists = true;
 void nativeInit(UINT64 hash) { currentHash=hash; args.clear(); }
 void nativePush64(UINT64 value) { args.push_back(value); }
 PUINT64 nativeCall() {
@@ -18,6 +19,15 @@ PUINT64 nativeCall() {
     if (currentHash==0xC20E50AA46D09CA8) { selectedSeat=int(args.at(3)); ++enterCalls; }
     if (currentHash==0x7239B21A38F536BA) result[0]=1;
     if (currentHash==0x9614299DCB53E54B) *reinterpret_cast<int*>(args.at(0))=0;
+    if (currentHash==0xCD90657D4C30E1CA || currentHash==0xD0EF8A959B8A4CB9 || currentHash==0xB215AAC32D25D019)
+        result[0]=reinterpret_cast<UINT64>("TEST"); // zone, street, vehicle label
+    if (currentHash==0x1DD1F58F493F1DA5) result[0]=waypointActive;
+    if (currentHash==0x1BEDE233E6CD2A1F) { assert(args.at(0)==8); result[0]=42; }
+    if (currentHash==0xA6DB27D19ECBB7DA) result[0]=waypointExists;
+    if (currentHash==0x586AFE3FF72D996E) {
+        Vector3 point{}; point.x=300; point.y=400; point.z=0;
+        memcpy(result,&point,sizeof(point));
+    }
     return result;
 }
 void scriptWait(DWORD) {}
@@ -29,6 +39,15 @@ int worldGetAllVehicles(int*,int) { return 0; }
 
 int main(int argc,char** argv) {
     companion=9;
+    assert(snapshot(1)["context"]["waypoint"].is_null());
+    waypointActive=true;
+    auto mapState=snapshot(1);
+    assert(mapState["context"]["waypoint"]["pos"]["x"]==300);
+    assert(mapState["context"]["waypoint"]["distance_2d"]==500);
+    assert(mapState["context"]["waypoint"]["z_verified"]==false);
+    waypointExists=false;
+    assert(snapshot(1)["context"]["waypoint"].is_null());
+    waypointActive=false;
     execute({{"action","enter_vehicle"}},1);
     assert(selectedSeat==0 && enterCalls==1);
     freeSeats=6; execute({{"action","enter_vehicle"}},1);
@@ -44,7 +63,7 @@ int main(int argc,char** argv) {
     responseCommands.push_back({{"action","follow"}}); unsigned before=epoch;
     removeCompanion(); assert(epoch==before+1 && !bridgeActive && responseCommands.empty());
     assert(argc==2); brainPort=static_cast<INTERNET_PORT>(std::stoi(argv[1]));
-    latestState={{"you",{{"health",100}}},{"context",{{"source","gta5-story"}}}};
+    latestState=mapState;
     pendingEvents.push_back({{"type","damage"},{"who","you"},{"amount",5}});
     bridgeActive=true;
     HANDLE worker=CreateThread(nullptr,0,httpWorker,nullptr,0,nullptr);

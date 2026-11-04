@@ -178,6 +178,20 @@ static json snapshot(Ped player) {
     Hash street=0,crossing=0; PATHFIND::GET_STREET_NAME_AT_COORD(p.x,p.y,p.z,&street,&crossing);
     state["context"]["street"]=UI::GET_STREET_NAME_FROM_HASH_KEY(street);
     state["context"]["hour"]=TIME::GET_CLOCK_HOURS();
+    // Read the user's purple map waypoint on the game fiber, never in HTTP.
+    state["context"]["waypoint"] = nullptr;
+    if (UI::IS_WAYPOINT_ACTIVE()) {
+        auto blip = UI::GET_FIRST_BLIP_INFO_ID(8);
+        if (UI::DOES_BLIP_EXIST(blip)) {
+            auto target = UI::GET_BLIP_COORDS(blip);
+            state["context"]["waypoint"] = {
+                {"pos",position(target)},
+                {"distance_2d",std::hypot(target.x-p.x,target.y-p.y)},
+                {"zone",ZONE::GET_NAME_OF_ZONE(target.x,target.y,target.z)},
+                {"z_verified",false}
+            };
+        }
+    }
     return state;
 }
 

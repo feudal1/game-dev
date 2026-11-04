@@ -39,6 +39,8 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 try:
     subprocess.run([str(root / "build/native_tests.exe"), str(server.server_port)], cwd=root / "build", check=True)
     assert seen[0]["context"]["source"] == "gta5-story"
+    assert seen[0]["context"]["waypoint"]["pos"] == {"x": 300, "y": 400, "z": 0}
+    assert seen[0]["context"]["waypoint"]["distance_2d"] == 500
     assert seen[0]["events"][0]["amount"] == 5
 finally:
     server.shutdown()
