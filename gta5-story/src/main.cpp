@@ -232,6 +232,7 @@ static json snapshot(Ped player) {
         {"ped",{{"pos",position(q)},{"health",ENTITY::GET_ENTITY_HEALTH(companion)/2},{"dist",distance(p,q)},{"mode",mode},
             {"in_vehicle",bool(PED::IS_PED_IN_ANY_VEHICLE(companion,false))}}},
         {"context",{{"source","gta5-story"},{"game","GTA5 Legacy story mode"},
+            {"cutscene",bool(CUTSCENE::IS_CUTSCENE_ACTIVE())},
             {"climb_help","支持动：[{\"action\":\"climb\"}]，在人物靠近可攀爬矮墙/栏杆时尝试翻越；不是穿墙，不能翻任意高墙，动作是否成功以之后状态为准。"},
             {"zone",ZONE::GET_NAME_OF_ZONE(p.x,p.y,p.z)}, {"mission",bool(GAMEPLAY::GET_MISSION_FLAG())}}}};
     if (v) state["you"]["in_vehicle"]=VEHICLE::GET_DISPLAY_NAME_FROM_VEHICLE_MODEL(ENTITY::GET_ENTITY_MODEL(v));
