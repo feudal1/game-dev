@@ -23,6 +23,7 @@ static std::atomic<int> keyRequest{0};
 static unsigned epoch = 0;
 static bool bridgeActive = false;
 static Ped companion = 0;
+static Blip companionBlip = 0;
 static std::string mode = "follow";
 static Vector3 destination{};
 static bool enabled = true;
@@ -112,6 +113,8 @@ static DWORD WINAPI httpWorker(void*) {
 }
 
 static void removeCompanion() {
+    if (companionBlip) UI::REMOVE_BLIP(&companionBlip);
+    companionBlip = 0;
     if (companion && ENTITY::DOES_ENTITY_EXIST(companion)) PED::DELETE_PED(&companion);
     companion = 0;
     climbUntil = 0;
@@ -137,6 +140,14 @@ static void spawnCompanion(Ped player) {
     PED::SET_PED_CAN_BE_DRAGGED_OUT(companion,false);
     PED::SET_PED_CONFIG_FLAG(companion,184,true);
     PED::SET_PED_DEFAULT_COMPONENT_VARIATION(companion);
+    companionBlip = UI::ADD_BLIP_FOR_ENTITY(companion);
+    UI::SET_BLIP_SPRITE(companionBlip,1);
+    UI::SET_BLIP_COLOUR(companionBlip,3);
+    UI::SET_BLIP_SCALE(companionBlip,0.85f);
+    UI::SET_BLIP_AS_SHORT_RANGE(companionBlip,false);
+    UI::BEGIN_TEXT_COMMAND_SET_BLIP_NAME(str("STRING"));
+    UI::_ADD_TEXT_COMPONENT_STRING(str("AI Companion"));
+    UI::END_TEXT_COMMAND_SET_BLIP_NAME(companionBlip);
     mode = "follow";
     log("Companion spawned");
 }
