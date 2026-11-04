@@ -1,0 +1,123 @@
+# ScriptHookV：安装与剧情模式 AI 同伴移植经验
+
+记录日期：2026-11-04。源码正本：`gta5-story/`，AI 大脑：独立 game-buddy 仓库。
+
+## 1. 先分清运行环境
+
+FiveM 本地服务器不会加载原版主线任务。保留剧情应从 Steam/Rockstar 启动 GTA5 Legacy，进入故事模式读取存档。
+ScriptHookV 是单机原生函数调用与 ASI 插件运行环境，不会自动执行 FiveM Lua。
+这次采用 C++ ASI 直接调用 ScriptHookV SDK，不依赖 ScriptHookVDotNet，也不需要安装 .NET 脚本层。
+SDK 的 `ScriptHookV.lib` 是编译用导入库，游戏目录的 `ScriptHookV.dll` 才是运行库，二者不能混用。
+
+## 2. 游戏版本与运行库必须匹配
+
+读取实际 `GTA5.exe` 的 FileVersion/ProductVersion，不能把 FiveM 缓存的游戏构建号当成单机 exe 版本。
+本机路径：`G:\SteamLibrary\steamapps\common\Grand Theft Auto V`。
+本次实际游戏版本 `1.0.3889.0`，官方 ScriptHookV 为 `v3889.0 / 1158.13`，官网列出的两个版本分别对应两种游戏版本，不能仅按数字大小选。
+
+官方下载页：<https://www.dev-c.com/gtav/scripthookv/>。
+本次运行包：`ScriptHookV_3889.0_1158.13.zip`。
+SHA-256：`b64c97c3353906f14621e7e9511e4aec2a7d436ecc21ed124d3816585e2e6188`。
+游戏更新后重新核对官方支持列表，旧构建通过不代表能兼容更新后的 exe。
+
+## 3. 下载成功不等于拿到了压缩包
+
+本次 `www.dev-c.com` 的 HTTPS 文件链接曾返回 HTML 页面，HTTP 状态/下载退出码并不足以判定有效。
+改用官方裸域名 `https://dev-c.com/files/...` 并带官网 Referer 后拿到有效 ZIP；另一官方入口下载的有效包 SHA-256 一致。
+必须检查 ZIP 格式、目录内容和哈希，遇到 HTML 不能直接改扩展名后安装。
+`setup-deps.ps1` 对 SDK 和 JSON 头文件固定哈希校验，版本变化需要主动核对后更新哈希。
+
+## 4. 安装与备份
+
+按本次官方包说明安装 `bin/` 中运行所需文件到 `GTA5.exe` 同目录：
+
+| 文件 | 用途 |
+| --- | --- |
+| `ScriptHookV.dll` | 运行库 |
+| `dinput8.dll`、`xinput1_4.dll` | 本次官方包内的加载器组件 |
+| `args.txt` | 本次官方包内启动参数 |
+| `NativeTrainer.asi` | 可选示例修改器，本次未安装 |
+| `GameBuddyStory.asi` | 自己编译的 AI 同伴插件 |
+
+这里是本次包的实测内容，不应假设未来所有版本都需要相同文件。
+已有文件先备份再覆盖，原 `commandline.txt` 参数保留并追加单机所需的 `-nobattleye`。
+本机备份目录：`E:\my_data\gta5-mod-backups\scripthookv-*`。
+只用于单机故事模式，不使用 GTA Online；不删除反作弊程序、不修改游戏 exe，不碰剧情存档。
+`install.ps1` 检查游戏目录、运行库与 GTA5 是否运行，复制 ASI 后比较源/目标哈希。
+替换插件前退出 GTA5，避免文件锁和旧模块仍在内存中；回退时恢复备份插件，或在退出游戏后移走本插件 ASI。
+
+## 5. 编译环境与实际踩坑
+
+本机有 VS2022 C++ Build Tools，但 `cl.exe` 不在普通 PowerShell PATH，需先调用 `vcvars64.bat` 建立 x64 编译环境。
+运行 `gta5-story/build.cmd`：C++17、x64 DLL、链接 `ScriptHookV.lib` 与 `winhttp.lib`，输出扩展名为 `.asi`。
+不需要安装新的编译器或整个 Visual Studio IDE。
+
+- Windows 头文件把 `near` 定义为宏，用它做变量名会出现看似无关的 `auto` 语法错误；本次改名为 `nearby`。
+- 使用 `WIN32_LEAN_AND_MEAN`、`NOMINMAX`，减少 Windows 宏干扰，尤其是 `std::clamp`/标准库代码。
+- Python 把含引号的整段命令作为 `subprocess.run(['cmd','/c', command])` 参数传入时，曾因转义导致 vcvars 路径失效。测试改成写入 build 目录下临时 `.cmd` 后执行，避免多层引号。
+- SDK 原生声明较旧，不能直接照搬 FiveM 的函数名、参数数目和命名空间，逐项核对 `natives.h`。
+- SDK 的 Vector3 带有填充布局，不要替换成普通紧密排列的三个 float，否则可能破坏原生返回值 ABI。
+
+## 6. 线程与实体生命周期
+
+ScriptHookV 原生调用只能在 ScriptMain 的游戏脚本 fiber 上执行。
+HTTP/LLM 最多可能等待两分钟，绝不能在游戏循环同步请求，也不能把原生调用搬到 Windows 后台线程。
+当前结构：游戏线程采状态 → 互斥锁发布 JSON → 后台 WinHTTP 请求 → 响应动作入队 → 游戏线程执行。
+锁内不调用 WAIT、不做网络请求；每次只有一个 HTTP 请求在途，HTTP 失败不冻结游戏。
+
+模型加载和动作字典加载都设超时，等待使用 SDK `WAIT` 让出游戏脚本执行权。
+过场、切主角、死亡或关闭人物时，仅删除自己创建的同伴，并递增 epoch：旧请求回来时丢弃其动作，避免误控新人物。
+后台工作线程只启动一次，模块固定到进程生命周期，避免脚本重新初始化重复启动线程或模块卸载后线程访问已释放代码。
+这意味着更新插件应完整退出并重启游戏，不能把热重载当作已支持功能。
+
+## 7. 保留剧情，不接管剧情
+
+只生成人物、采集状态和执行自有同伴动作，不改玩家出生点、金钱、装备、主角模型或任务脚本。
+FiveM 配发枪/车/现金属于自由服便利功能，不照搬到剧情模式。
+过场/切主角/死亡时暂停人物，恢复正常游戏后再生成；任务期间不做远距离传送。
+这是一组防干扰措施，不代表已验证所有任务兼容。个别任务异常时按 F11 暂停同伴。
+
+上车优先玩家当前车辆，空副驾驶（座位 0）优先，其次后座；不使用 -1（驾驶位）或 -2（任意座位）。
+满座不抢座，配置 flag 184 防止自动挪驾驶位；原生动作模拟测试覆盖了副驾驶、后座和满座分支。
+
+## 8. AI 链路继续共用
+
+单机同样 POST game-buddy `127.0.0.1:8809/aiped/state`，`context.source=gta5-story` 标识来源。
+Ctrl+Alt+G 使用桌面中文输入窗，避免游戏内 CEF/输入法候选框问题；F10 生成人物/归队，F11 开关人物。
+字幕和津风语音只由 game-buddy 显示/播放，不重复画角色头顶文字。
+主动对话默认新截图；自主发言距上次回复超过 180 秒时附图。
+每次回复的 `等：秒数` 决定下一次唤醒，任务栏读同一个真实 next_at。
+
+单请求 HTTP 在等待 LLM 时不会每三秒再发心跳，因此不能机械地把“超过 10 秒没心跳”判为桥离线。
+game-buddy 已在对话锁占用期间保持桥在线，Ctrl+Alt+G 继续入人物队列，避免同一次游戏对话突然掉回普通陪聊。
+F11 关闭的是游戏人物；任务栏 AI陪玩总开关控制自主发言，手动对话仍可使用。
+
+## 9. 分层验收与当前证据
+
+| 层次 | 检查方式 | 本次状态 |
+| --- | --- | --- |
+| 版本/安装 | exe 版本匹配、运行包校验、安装 ASI 哈希比较 | 通过 |
+| 编译 | `build.cmd` | 通过 |
+| 原生策略模拟 | `python tests/run.py`：空副驾/后座/满座、动作、删除 epoch | 通过 |
+| 网络集成 | 测试程序真实 WinHTTP → 临时本地 HTTP 服务 → 返回动作 | 通过 |
+| AI 服务回归 | game-buddy `app/selftest.py` | 通过 |
+| 实际 ASI 加载/人物动作/主线兼容 | 故事模式读档后检查日志并游玩 | 尚未验收 |
+
+模拟 native dispatcher 只证明指令和参数选择，不证明游戏内寻路、动画效果或当前版本 native ABI 全部正确。
+这次通过 Steam 发起启动后未出现 GTA5 单机进程和插件日志，因此不能宣称“已进游戏验证”。
+
+读档后按顺序检查游戏目录日志：
+
+1. `asiloader.log`：ASI 加载器是否发现/加载插件。
+2. `ScriptHookV.log`：版本支持、脚本注册、原生调用错误。
+3. `GameBuddyStory.log`：Loaded、Companion spawned、HTTP 异常、动作拒绝。
+
+没有任何加载日志时先查是否实际启动了 Legacy 单机、目录是否正确，不先改 AI 服务。
+有 Loaded 没人物则查模型/暂停状态；人物正常但不回复才查 8809、game-buddy 日志与模型请求。
+最后做副驾上车、F11/F10、切主角、过场、死亡恢复和网络断线测试。
+
+## 10. 仓库边界
+
+源码、构建/安装脚本、测试和经验入 game-dev；游戏大脑保持 game-buddy 独立。
+SDK、官方运行包、第三方头文件下载缓存放 ignored vendor，编译产物放 ignored build，不把游戏文件或密钥提交进开源仓库。
+重新部署用依赖下载脚本与哈希恢复环境，避免提交二进制代替可重现的构建步骤。

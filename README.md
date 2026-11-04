@@ -8,6 +8,7 @@
 | `fivem/aiped/` | FiveM AI 同伴资源，含服务端 HTTP 中继 |
 | `fivem/aiped-map/` | FiveM 本地自由服出生点、配发车/武器 |
 | `docs/fivem-lessons.md` | FiveM 连接、出生、输入法、动作、部署经验 |
+| `docs/scripthookv-lessons.md` | ScriptHookV 版本匹配、安装、单机移植、线程与验收经验 |
 | `docs/architecture.md` | 共用协议、线程约束和验收方法 |
 
 2026-11-04 将 fivem-ai-ped 工作区中的资源汇入本仓库，原仓库保留历史与回退。
