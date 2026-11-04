@@ -74,7 +74,13 @@ int main(int argc,char** argv) {
     playerInVehicle=true; freeSeats=7;
     companion=9;
     assert(snapshot(1)["context"]["cutscene"]==false);
-    cutsceneActive=true; assert(snapshot(1)["context"]["cutscene"]==true); cutsceneActive=false;
+    cutsceneActive=true;
+    companion=0;
+    auto cutsceneState=snapshot(1);
+    assert(cutsceneState["context"]["cutscene"]==true);
+    assert(cutsceneState["ped"]["mode"]=="paused" && cutsceneState["ped"]["dist"]==-1);
+    companion=9;
+    cutsceneActive=false;
     execute({{"action","climb"}},1); assert(climbs==1 && mode=="follow");
     execute({{"action","climb"}},1); assert(climbs==1);
     assert(snapshot(1)["context"]["waypoint"].is_null());
@@ -103,6 +109,8 @@ int main(int argc,char** argv) {
     mission=false;
     // Removal invalidates in-flight replies and pending commands.
     responseCommands.push_back({{"action","follow"}}); unsigned before=epoch;
+    bridgeActive=true; removeCompanion(false); assert(bridgeActive);
+    responseCommands.push_back({{"action","follow"}}); before=epoch;
     removeCompanion(); assert(epoch==before+1 && !bridgeActive && responseCommands.empty());
     assert(argc==2); brainPort=static_cast<INTERNET_PORT>(std::stoi(argv[1]));
     latestState=mapState;

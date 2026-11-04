@@ -27,6 +27,7 @@ static Blip companionBlip = 0;
 static std::string mode = "follow";
 static Vector3 destination{};
 static bool enabled = true;
+static bool cutscenePaused = false;
 static ULONGLONG climbUntil = 0;
 struct SpeedSample { ULONGLONG at; int kmh; bool inVehicle; };
 static std::deque<SpeedSample> speedHistory;
@@ -100,7 +101,8 @@ static DWORD WINAPI httpWorker(void*) {
                 auto data = json::parse(reply);
                 auto commands = data.value("commands", json::array());
                 std::lock_guard<std::mutex> guard(bridgeMutex);
-                if (bridgeActive && requestEpoch == epoch && commands.is_array())
+                bool cutscene = payload.value("context", json::object()).value("cutscene", false);
+                if (bridgeActive && requestEpoch == epoch && !cutscene && commands.is_array())
                     for (auto& command : commands) responseCommands.push_back(command);
             } catch (const std::exception& e) { log(std::string("Invalid response: ")+e.what()); }
         } else log("Brain unavailable, HTTP="+std::to_string(status));
@@ -112,14 +114,15 @@ static DWORD WINAPI httpWorker(void*) {
     return 0;
 }
 
-static void removeCompanion() {
+static void removeCompanion(bool deactivateBridge = true) {
     if (companionBlip) UI::REMOVE_BLIP(&companionBlip);
     companionBlip = 0;
     if (companion && ENTITY::DOES_ENTITY_EXIST(companion)) PED::DELETE_PED(&companion);
     companion = 0;
     climbUntil = 0;
     std::lock_guard<std::mutex> guard(bridgeMutex);
-    bridgeActive = false; ++epoch;
+    if (deactivateBridge) bridgeActive = false;
+    ++epoch;
     responseCommands = pendingEvents = json::array();
     latestState = nullptr;
 }
@@ -237,15 +240,18 @@ static void execute(const json& c, Ped player) {
 }
 
 static json snapshot(Ped player) {
-    auto p=ENTITY::GET_ENTITY_COORDS(player,true), q=ENTITY::GET_ENTITY_COORDS(companion,true);
+    auto p=ENTITY::GET_ENTITY_COORDS(player,true);
+    bool hasCompanion=companion && ENTITY::DOES_ENTITY_EXIST(companion);
+    auto q=hasCompanion?ENTITY::GET_ENTITY_COORDS(companion,true):p;
     auto now=GetTickCount64();
     int speed=int(ENTITY::GET_ENTITY_SPEED(player)*3.6f);
     auto v=PED::GET_VEHICLE_PED_IS_IN(player,false);
     recordSpeed(now,speed,bool(v));
     json state={{"you",{{"pos",position(p)},{"health",ENTITY::GET_ENTITY_HEALTH(player)/2},
         {"speed",speed},{"speed_history",speedTimeline(now)},{"wanted",PLAYER::GET_PLAYER_WANTED_LEVEL(PLAYER::PLAYER_ID())}}},
-        {"ped",{{"pos",position(q)},{"health",ENTITY::GET_ENTITY_HEALTH(companion)/2},{"dist",distance(p,q)},{"mode",mode},
-            {"in_vehicle",bool(PED::IS_PED_IN_ANY_VEHICLE(companion,false))}}},
+        {"ped",{{"pos",position(q)},{"health",hasCompanion?ENTITY::GET_ENTITY_HEALTH(companion)/2:0},
+            {"dist",hasCompanion?distance(p,q):-1},{"mode",hasCompanion?mode:"paused"},
+            {"in_vehicle",hasCompanion && bool(PED::IS_PED_IN_ANY_VEHICLE(companion,false))}}},
         {"context",{{"source","gta5-story"},{"game","GTA5 Legacy story mode"},
             {"cutscene",bool(CUTSCENE::IS_CUTSCENE_ACTIVE())},
             {"climb_help","支持动：[{\"action\":\"climb\"}]，在人物靠近可攀爬矮墙/栏杆时尝试翻越；不是穿墙，不能翻任意高墙，动作是否成功以之后状态为准。"},
@@ -286,15 +292,33 @@ static void ScriptMain() {
     while (true) {
         WAIT(0);
         Ped player=PLAYER::PLAYER_PED_ID();
+        bool inCutscene=CUTSCENE::IS_CUTSCENE_ACTIVE();
         bool suspended=!PLAYER::IS_PLAYER_PLAYING(PLAYER::PLAYER_ID()) || !ENTITY::DOES_ENTITY_EXIST(player)
-            || ENTITY::IS_ENTITY_DEAD(player) || CUTSCENE::IS_CUTSCENE_ACTIVE()
+            || ENTITY::IS_ENTITY_DEAD(player)
             || STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS();
         if (suspended || player!=lastPlayer) {
             speedHistory.clear();
-            if (companion) removeCompanion();
+            if (companion || cutscenePaused) removeCompanion();
+            cutscenePaused=false;
             lastPlayer=player; lastHealth=0; readyAt=GetTickCount64()+3000;
             continue;
         }
+        if (inCutscene) {
+            if (!cutscenePaused) {
+                removeCompanion(false);
+                std::lock_guard<std::mutex> guard(bridgeMutex);
+                bridgeActive=true;
+                cutscenePaused=true;
+            }
+            if (GetTickCount64()-lastTick>=1000) {
+                lastTick=GetTickCount64();
+                auto state=snapshot(player);
+                std::lock_guard<std::mutex> guard(bridgeMutex);
+                latestState=std::move(state);
+            }
+            continue;
+        }
+        cutscenePaused=false;
         int key=keyRequest.exchange(0);
         if (key==VK_F11) { enabled=!enabled; speedHistory.clear(); removeCompanion(); log(enabled?"Enabled":"Disabled"); }
         if (key==VK_F10) { enabled=true; readyAt=0; recallCompanion(player); }
