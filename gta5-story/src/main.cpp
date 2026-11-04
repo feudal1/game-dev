@@ -1,0 +1,242 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <winhttp.h>
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <fstream>
+#include <cmath>
+#include <algorithm>
+#include "main.h"
+#include "natives.h"
+#include "json.hpp"
+
+using json = nlohmann::json;
+static std::mutex bridgeMutex;
+static json latestState, responseCommands = json::array(), pendingEvents = json::array();
+static std::atomic<bool> running{true};
+static std::atomic<bool> workerStarted{false};
+static INTERNET_PORT brainPort = 8809;
+static std::atomic<int> keyRequest{0};
+static unsigned epoch = 0;
+static bool bridgeActive = false;
+static Ped companion = 0;
+static std::string mode = "follow";
+static Vector3 destination{};
+static bool enabled = true;
+static char* str(const std::string& s) { return const_cast<char*>(s.c_str()); }
+static void log(const std::string& s) {
+    std::ofstream f("GameBuddyStory.log", std::ios::app);
+    f << GetTickCount64() << " " << s << "\n";
+}
+static json position(Vector3 p) { return {{"x",p.x},{"y",p.y},{"z",p.z}}; }
+static float distance(Vector3 a, Vector3 b) {
+    return std::sqrt((a.x-b.x)*(a.x-b.x)+(a.y-b.y)*(a.y-b.y)+(a.z-b.z)*(a.z-b.z));
+}
+
+// No game natives may run in this thread. One outstanding request at a time.
+static DWORD WINAPI httpWorker(void*) {
+    HINTERNET session = WinHttpOpen(L"GameBuddyStory/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) { log("WinHttpOpen failed"); return 1; }
+    WinHttpSetTimeouts(session, 3000, 3000, 5000, 120000);
+    while (running) {
+        json payload; unsigned requestEpoch;
+        {
+            std::lock_guard<std::mutex> guard(bridgeMutex);
+            if (bridgeActive && !latestState.is_null()) {
+                payload = latestState;
+                payload["events"] = pendingEvents;
+                pendingEvents = json::array();
+            }
+            requestEpoch = epoch;
+        }
+        if (payload.is_null()) { Sleep(250); continue; }
+        HINTERNET connect = WinHttpConnect(session, L"127.0.0.1", brainPort, 0);
+        HINTERNET request = connect ? WinHttpOpenRequest(connect, L"POST", L"/aiped/state",
+            nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0) : nullptr;
+        std::string body = payload.dump();
+        bool ok = request && WinHttpSendRequest(request, L"Content-Type: application/json\r\n", -1,
+                    body.data(), (DWORD)body.size(), (DWORD)body.size(), 0)
+                    && WinHttpReceiveResponse(request, nullptr);
+        DWORD status = 0, size = sizeof(status);
+        if (ok) ok = WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,
+                         WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX) && status == 200;
+        std::string reply;
+        while (ok) {
+            char buf[8192]; DWORD got = 0;
+            if (!WinHttpReadData(request, buf, sizeof(buf), &got)) { ok = false; break; }
+            if (!got) break;
+            reply.append(buf, got);
+            if (reply.size() > 1024*1024) { ok = false; break; }
+        }
+        if (ok) {
+            try {
+                auto data = json::parse(reply);
+                auto commands = data.value("commands", json::array());
+                std::lock_guard<std::mutex> guard(bridgeMutex);
+                if (bridgeActive && requestEpoch == epoch && commands.is_array())
+                    for (auto& command : commands) responseCommands.push_back(command);
+            } catch (const std::exception& e) { log(std::string("Invalid response: ")+e.what()); }
+        } else log("Brain unavailable, HTTP="+std::to_string(status));
+        if (request) WinHttpCloseHandle(request);
+        if (connect) WinHttpCloseHandle(connect);
+        for (int i=0; i<30 && running; ++i) Sleep(100);
+    }
+    WinHttpCloseHandle(session);
+    return 0;
+}
+
+static void removeCompanion() {
+    if (companion && ENTITY::DOES_ENTITY_EXIST(companion)) PED::DELETE_PED(&companion);
+    companion = 0;
+    std::lock_guard<std::mutex> guard(bridgeMutex);
+    bridgeActive = false; ++epoch;
+    responseCommands = pendingEvents = json::array();
+    latestState = nullptr;
+}
+static void spawnCompanion(Ped player) {
+    Hash model = GAMEPLAY::GET_HASH_KEY(str("a_f_y_hipster_02"));
+    if (!STREAMING::IS_MODEL_IN_CDIMAGE(model) || !STREAMING::IS_MODEL_VALID(model)) return;
+    STREAMING::REQUEST_MODEL(model);
+    auto deadline = GetTickCount64()+5000;
+    while (!STREAMING::HAS_MODEL_LOADED(model) && GetTickCount64()<deadline) WAIT(50);
+    if (!STREAMING::HAS_MODEL_LOADED(model)) { log("Model load timed out"); return; }
+    auto p = ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(player, 1.5f, 1.5f, 0);
+    companion = PED::CREATE_PED(4, model, p.x,p.y,p.z,ENTITY::GET_ENTITY_HEADING(player), false,false);
+    STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
+    if (!companion) { log("Companion creation failed"); return; }
+    ENTITY::SET_ENTITY_AS_MISSION_ENTITY(companion,true,true);
+    ENTITY::SET_ENTITY_INVINCIBLE(companion,true);
+    PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(companion,true);
+    PED::SET_PED_CAN_BE_DRAGGED_OUT(companion,false);
+    PED::SET_PED_CONFIG_FLAG(companion,184,true);
+    PED::SET_PED_DEFAULT_COMPONENT_VARIATION(companion);
+    mode = "follow";
+    log("Companion spawned");
+}
+
+static Vehicle vehicleFor(Ped player) {
+    auto current = PED::GET_VEHICLE_PED_IS_IN(player,false);
+    if (current) return current;
+    Vehicle vehicles[128]; int count = worldGetAllVehicles(vehicles,128);
+    auto p = ENTITY::GET_ENTITY_COORDS(player,true); float best = 20;
+    Vehicle found = 0;
+    for (int i=0;i<count;++i) {
+        float d = distance(p,ENTITY::GET_ENTITY_COORDS(vehicles[i],true));
+        if (d<best) { best=d; found=vehicles[i]; }
+    }
+    return found;
+}
+static void execute(const json& c, Ped player) {
+    if (!c.is_object()) return;
+    std::string action = c.value("action", "");
+    if (action=="follow") mode="follow";
+    else if (action=="stop") { mode="stop"; AI::CLEAR_PED_TASKS(companion); AI::TASK_STAND_STILL(companion,-1); }
+    else if (action=="wander") { mode="wander"; AI::TASK_WANDER_STANDARD(companion,10,10); }
+    else if (action=="goto" && c.contains("x") && c.contains("y") && c.contains("z")) {
+        destination.x=c.at("x").get<float>(); destination.y=c.at("y").get<float>(); destination.z=c.at("z").get<float>();
+        if (!std::isfinite(destination.x)||!std::isfinite(destination.y)||!std::isfinite(destination.z)) return;
+        mode="goto";
+        AI::TASK_GO_STRAIGHT_TO_COORD(companion,destination.x,destination.y,destination.z,2,-1,0,0.5f);
+    } else if (action=="enter_vehicle") {
+        auto v=vehicleFor(player);
+        if (!v) return;
+        if (PED::IS_PED_IN_VEHICLE(companion,v,false)) { mode="veh"; return; }
+        for (int seat=0;seat<VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(v);++seat) {
+            if (VEHICLE::IS_VEHICLE_SEAT_FREE(v,seat)) {
+                mode="veh"; AI::TASK_ENTER_VEHICLE(companion,v,15000,seat,2,1,0); return;
+            }
+        }
+        log("No empty passenger seat; driver seat never selected");
+    } else if (action=="exit_vehicle") {
+        if (PED::IS_PED_IN_ANY_VEHICLE(companion,false)) AI::TASK_LEAVE_VEHICLE(companion,PED::GET_VEHICLE_PED_IS_IN(companion,false),0);
+        mode="follow";
+    } else if (action=="anim") {
+        auto dict=c.value("dict", ""), name=c.value("name", "");
+        if (dict.empty()||name.empty()) return;
+        STREAMING::REQUEST_ANIM_DICT(str(dict)); auto deadline=GetTickCount64()+2000;
+        while (!STREAMING::HAS_ANIM_DICT_LOADED(str(dict)) && GetTickCount64()<deadline) WAIT(50);
+        if (STREAMING::HAS_ANIM_DICT_LOADED(str(dict))) {
+            AI::TASK_PLAY_ANIM(companion,str(dict),str(name),8,-8,std::clamp(c.value("duration",4000),0,30000),1,0,false,false,false);
+            STREAMING::REMOVE_ANIM_DICT(str(dict));
+        }
+    }
+}
+
+static json snapshot(Ped player) {
+    auto p=ENTITY::GET_ENTITY_COORDS(player,true), q=ENTITY::GET_ENTITY_COORDS(companion,true);
+    json state={{"you",{{"pos",position(p)},{"health",ENTITY::GET_ENTITY_HEALTH(player)/2},
+        {"speed",int(ENTITY::GET_ENTITY_SPEED(player)*3.6f)},{"wanted",PLAYER::GET_PLAYER_WANTED_LEVEL(PLAYER::PLAYER_ID())}}},
+        {"ped",{{"pos",position(q)},{"health",ENTITY::GET_ENTITY_HEALTH(companion)/2},{"dist",distance(p,q)},{"mode",mode},
+            {"in_vehicle",bool(PED::IS_PED_IN_ANY_VEHICLE(companion,false))}}},
+        {"context",{{"source","gta5-story"},{"game","GTA5 Legacy story mode"},
+            {"zone",ZONE::GET_NAME_OF_ZONE(p.x,p.y,p.z)}, {"mission",bool(GAMEPLAY::GET_MISSION_FLAG())}}}};
+    auto v=PED::GET_VEHICLE_PED_IS_IN(player,false);
+    if (v) state["you"]["in_vehicle"]=VEHICLE::GET_DISPLAY_NAME_FROM_VEHICLE_MODEL(ENTITY::GET_ENTITY_MODEL(v));
+    Hash street=0,crossing=0; PATHFIND::GET_STREET_NAME_AT_COORD(p.x,p.y,p.z,&street,&crossing);
+    state["context"]["street"]=UI::GET_STREET_NAME_FROM_HASH_KEY(street);
+    state["context"]["hour"]=TIME::GET_CLOCK_HOURS();
+    return state;
+}
+
+static void ScriptMain() {
+    // Background worker must never outlive this module; pin for process lifetime.
+    HMODULE self; GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                  reinterpret_cast<LPCWSTR>(&httpWorker), &self);
+    if (!workerStarted.exchange(true)) {
+        HANDLE worker=CreateThread(nullptr,0,httpWorker,nullptr,0,nullptr);
+        if (worker) CloseHandle(worker);
+        else { workerStarted=false; log("Cannot start HTTP worker"); }
+    }
+    log("Loaded: F10 spawn/follow, F11 toggle. Chat: Ctrl+Alt+G");
+    ULONGLONG readyAt=GetTickCount64()+5000, lastTick=0;
+    Ped lastPlayer=0; int lastHealth=0;
+    while (true) {
+        WAIT(0);
+        Ped player=PLAYER::PLAYER_PED_ID();
+        bool suspended=!PLAYER::IS_PLAYER_PLAYING(PLAYER::PLAYER_ID()) || !ENTITY::DOES_ENTITY_EXIST(player)
+            || ENTITY::IS_ENTITY_DEAD(player) || CUTSCENE::IS_CUTSCENE_ACTIVE()
+            || STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS();
+        if (suspended || player!=lastPlayer) {
+            if (companion) removeCompanion();
+            lastPlayer=player; lastHealth=0; readyAt=GetTickCount64()+3000;
+            continue;
+        }
+        int key=keyRequest.exchange(0);
+        if (key==VK_F11) { enabled=!enabled; removeCompanion(); log(enabled?"Enabled":"Disabled"); }
+        if (key==VK_F10) { enabled=true; mode="follow"; readyAt=0; }
+        if (!enabled || GetTickCount64()<readyAt) continue;
+        if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion) || ENTITY::IS_ENTITY_DEAD(companion)) {
+            removeCompanion(); spawnCompanion(player); readyAt=GetTickCount64()+5000;
+            if (!companion) continue;
+        }
+        json commands;
+        { std::lock_guard<std::mutex> guard(bridgeMutex); commands=std::move(responseCommands); responseCommands=json::array(); }
+        for (auto& c:commands) { try { execute(c,player); } catch(const std::exception& e) { log(std::string("Rejected command: ")+e.what()); } }
+        if (GetTickCount64()-lastTick<1000) continue;
+        lastTick=GetTickCount64();
+        auto p=ENTITY::GET_ENTITY_COORDS(player,true), q=ENTITY::GET_ENTITY_COORDS(companion,true);
+        if (mode=="follow" && !PED::IS_PED_IN_ANY_VEHICLE(companion,true)) {
+            if (distance(p,q)>60 && !GAMEPLAY::GET_MISSION_FLAG()) {
+                auto nearby=ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(player,1.5f,1.5f,0);
+                ENTITY::SET_ENTITY_COORDS(companion,nearby.x,nearby.y,nearby.z,false,false,false,true);
+            } else if (distance(p,q)>3) AI::TASK_FOLLOW_TO_OFFSET_OF_ENTITY(companion,player,1.5f,-1.5f,0,2,-1,2,true);
+        } else if (mode=="goto" && distance(q,destination)<2) mode="follow";
+        auto state=snapshot(player); int health=ENTITY::GET_ENTITY_HEALTH(player);
+        { std::lock_guard<std::mutex> guard(bridgeMutex);
+          latestState=std::move(state); bridgeActive=true;
+          if (lastHealth && lastHealth-health>=3) pendingEvents.push_back({{"type","damage"},{"who","you"},{"amount",lastHealth-health}});
+        }
+        lastHealth=health;
+    }
+}
+static void OnKey(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL wasDown, BOOL isUp) {
+    if (!isUp && !wasDown && (key==VK_F10||key==VK_F11)) keyRequest=key;
+}
+BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
+    if (reason==DLL_PROCESS_ATTACH) { DisableThreadLibraryCalls(module); scriptRegister(module,ScriptMain); keyboardHandlerRegister(OnKey); }
+    if (reason==DLL_PROCESS_DETACH) { running=false; scriptUnregister(module); keyboardHandlerUnregister(OnKey); }
+    return TRUE;
+}

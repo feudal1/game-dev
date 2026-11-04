@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: transparent; }
+  #wrap {
+    display: none;
+    position: fixed;
+    left: 50%; bottom: 18%;
+    transform: translateX(-50%);
+    width: 460px;
+  }
+  #box {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 12px 16px;
+    font: 15px/1.4 "Microsoft YaHei", sans-serif;
+    color: #ffd9a0;
+    background: rgba(15, 15, 18, 0.82);
+    border: 1px solid rgba(255, 180, 80, 0.55);
+    border-radius: 8px;
+    outline: none;
+  }
+  #box::placeholder { color: rgba(255, 217, 160, 0.45); }
+  #box:focus { border-color: rgba(255, 200, 120, 0.9); }
+</style>
+</head>
+<body>
+<div id="wrap"><input id="box" placeholder="和 AI 说话，回车发送 · Esc 关闭" autocomplete="off"></div>
+<script>
+  const wrap = document.getElementById('wrap');
+  const box = document.getElementById('box');
+  let composing = false;
+
+  box.addEventListener('compositionstart', () => { composing = true; });
+  box.addEventListener('compositionend', () => { composing = false; });
+
+  window.addEventListener('message', (e) => {
+    const d = e.data || {};
+    if (d.action === 'open') {
+      wrap.style.display = 'block';
+      box.value = '';
+      composing = false;
+      setTimeout(() => box.focus(), 50);
+    } else if (d.action === 'close') {
+      wrap.style.display = 'none';
+    }
+  });
+
+  function post(name, body) {
+    fetch(`https://${GetParentResourceName()}/${name}`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    });
+  }
+
+  box.addEventListener('keydown', (e) => {
+    // Enter/Escape belong to the IME while selecting Chinese characters.
+    // Some CEF/IME combinations only expose the legacy key code 229.
+    if (composing || e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') {
+      const t = box.value.trim();
+      if (!t) return;
+      e.preventDefault();
+      wrap.style.display = 'none';
+      post('say', { text: t });
+    } else if (e.key === 'Escape') {
+      wrap.style.display = 'none';
+      post('close');
+    }
+  });
+</script>
+</body>
+</html>

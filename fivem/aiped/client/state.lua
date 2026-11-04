@@ -1,0 +1,101 @@
+-- 状态采集：组装上报给大脑的 JSON（不含动作，动作在 brain.lua / main.lua）
+local lastPlayerHealth = nil
+local lastPedHealth = nil
+
+local function zoneName(x, y, z)
+    local ok, label = pcall(GetLabelText, GetNameOfZone(x, y, z))
+    if ok and label and label ~= '' and label ~= 'NULL' then
+        return label
+    end
+    return '未知区域'
+end
+
+local function streetName(x, y, z)
+    local ok, street = pcall(GetStreetNameAtCoord, x, y, z)
+    if not ok then return '' end
+    local ok2, name = pcall(GetStreetNameFromHashKey, street)
+    return (ok2 and name) and name or ''
+end
+
+local function countPool(pool, coords, radius)
+    local ok, list = pcall(GetGamePool, pool)
+    if not ok or not list then return 0 end
+    local n = 0
+    for _, h in ipairs(list) do
+        if DoesEntityExist(h) and #(GetEntityCoords(h) - coords) <= radius then
+            n = n + 1
+        end
+    end
+    return n
+end
+
+function BuildState()
+    local pid = PlayerId()
+    local p = PlayerPedId()
+    local pc = GetEntityCoords(p)
+
+    local st = {}
+
+    st.you = {
+        pos = { x = pc.x, y = pc.y, z = pc.z },
+        health = math.floor(GetEntityHealth(p) / 2),
+        speed = math.floor(GetEntitySpeed(p) * 3.6),
+        wanted = GetPlayerWantedLevel(pid),
+        players_online = #GetActivePlayers(),
+    }
+
+    if IsPedInAnyVehicle(p, false) then
+        local veh = GetVehiclePedIsIn(p, false)
+        local ok, model = pcall(GetLabelText, GetDisplayNameFromVehicleModel(GetEntityModel(veh)))
+        st.you.in_vehicle = (ok and model and model ~= 'NULL') and model or '载具'
+        st.you.vehicle_speed = math.floor(GetEntitySpeed(veh) * 3.6)
+    end
+
+    if ped and DoesEntityExist(ped) then
+        local qc = GetEntityCoords(ped)
+        st.ped = {
+            pos = { x = qc.x, y = qc.y, z = qc.z },
+            health = math.floor(GetEntityHealth(ped) / 2),
+            dist = math.floor(#(qc - pc) * 10) / 10,
+            mode = mode,
+        }
+        if IsPedInAnyVehicle(ped, false) then
+            st.ped.in_vehicle = true
+        end
+    end
+
+    st.context = {
+        street = streetName(pc.x, pc.y, pc.z),
+        zone = zoneName(pc.x, pc.y, pc.z),
+        time = string.format('%02d:%02d', GetClockHours(), GetClockMinutes()),
+        weather = GetPrevWeatherTypeHashName(),
+        nearby_peds = countPool('CPed', pc, 30.0),
+        nearby_vehicles = countPool('CVehicle', pc, 30.0),
+    }
+
+    return st
+end
+
+-- 事件采集：扣血 / 人物倒地 → 排队待上报（brain.lua 消费）
+function PollEvents()
+    local p = PlayerPedId()
+    local ph = GetEntityHealth(p)
+    if lastPlayerHealth ~= nil and lastPlayerHealth - ph >= Config.DamageMinAmount then
+        queueEvent({ type = 'damage', who = 'you', amount = lastPlayerHealth - ph })
+    end
+    lastPlayerHealth = ph
+
+    if ped and DoesEntityExist(ped) then
+        local qh = GetEntityHealth(ped)
+        if lastPedHealth ~= nil and lastPedHealth - qh >= Config.DamageMinAmount then
+            queueEvent({ type = 'damage', who = 'ped', amount = lastPedHealth - qh })
+        end
+        lastPedHealth = qh
+        if IsEntityDead(ped) then
+            queueEvent({ type = 'ped_down' })
+            respawnPed()
+        end
+    else
+        lastPedHealth = nil
+    end
+end

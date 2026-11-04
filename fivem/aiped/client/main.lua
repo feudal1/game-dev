@@ -1,0 +1,191 @@
+-- AI 陪玩人物主逻辑：生成/删除、跟随、头顶说话、/aiped 指令
+ped = nil            -- 当前 AI 人物句柄（state.lua / brain.lua 共用）
+mode = 'follow'      -- follow | goto | wander | stop | veh
+gotoTarget = nil
+pendingSay = nil     -- { text =, expires = }
+
+local function chatMsg(text)
+    TriggerEvent('chat:addMessage', { color = { 255, 180, 80 }, args = { 'AI', text } })
+end
+
+local function loadModel(name)
+    local hash = GetHashKey(name)
+    if not IsModelInCdimage(hash) or not IsModelAPed(hash) then return nil end
+    RequestModel(hash)
+    local t0 = GetGameTimer()
+    while not HasModelLoaded(hash) and GetGameTimer() - t0 < 5000 do Wait(10) end
+    if not HasModelLoaded(hash) then return nil end
+    return hash
+end
+
+function spawnPed(modelName)
+    if ped and DoesEntityExist(ped) then deletePed() end
+    local hash = loadModel(modelName or Config.PedModel)
+    if not hash then
+        chatMsg(('找不到模型 %s'):format(modelName or Config.PedModel))
+        return
+    end
+    local p = PlayerPedId()
+    local pos = GetOffsetFromEntityInWorldCoords(p, 0.0, Config.SpawnDistance, 0.0)
+    ped = CreatePed(4, hash, pos.x, pos.y, pos.z - 1.0, GetEntityHeading(p), false, false)
+    SetModelAsNoLongerNeeded(hash)
+    if not ped or ped == 0 then
+        chatMsg('人物生成失败')
+        return
+    end
+
+    SetEntityInvincible(ped, Config.PedInvincible)
+    SetPedCanBeTargetted(ped, false)
+    SetPedCanBeDraggedOut(ped, false)
+    SetBlockingOfNonTemporaryEvents(ped, true)
+    SetPedDiesInWater(ped, false)
+    SetPedSuffersCriticalHits(ped, false)
+    SetPedDefaultComponentVariation(ped)
+    SetPedRandomComponentVariation(ped, false)
+    -- 保持纯本地实体：不要 NetworkRegisterEntityAsNetworked / SetEntityAsMissionEntity，
+    -- 注册进网络会在会话里产生幽灵玩家条目（Dropping duplicate player），卡死整个出生流程
+
+    mode = 'follow'
+    chatMsg('AI 人物已生成，用 /aiped 加内容 和 TA 聊天')
+end
+
+function deletePed()
+    if ped and DoesEntityExist(ped) then
+        DeletePed(ped)
+    end
+    ped = nil
+    pendingSay = nil
+end
+
+function respawnPed()
+    local model = Config.PedModel
+    deletePed()
+    spawnPed(model)
+end
+
+-- 跟随/到达检测循环
+CreateThread(function()
+    while true do
+        Wait(1000)
+        if ped and DoesEntityExist(ped) and not IsEntityDead(ped) then
+            local p = PlayerPedId()
+            local d = #(GetEntityCoords(ped) - GetEntityCoords(p))
+            if mode == 'follow' and not IsPedInAnyVehicle(ped, true) then
+                if d > 60.0 and Config.TeleportIfFar then
+                    local pos = GetOffsetFromEntityInWorldCoords(p, 0.0, Config.SpawnDistance, 0.0)
+                    SetEntityCoords(ped, pos.x, pos.y, pos.z)
+                elseif d > 3.0 then
+                    TaskGoToEntity(ped, p, -1, 2.5, 2.0, 1074530367, 0)
+                end
+            elseif mode == 'goto' and gotoTarget then
+                if d < 2.0 then
+                    gotoTarget = nil
+                    mode = 'follow'
+                end
+            end
+        end
+    end
+end)
+
+-- 头顶说话
+local function DrawText3D(x, y, z, text)
+    SetTextScale(0.35, 0.35)
+    SetTextFont(4)
+    SetTextProportional(1)
+    SetTextColour(255, 200, 120, 215)
+    SetTextOutline()
+    SetTextEntry('STRING')
+    SetTextCentre(true)
+    AddTextComponentString(text)
+    SetDrawOrigin(x, y, z, 0)
+    EndTextCommandDisplayText(0.0, 0.0)
+    ClearDrawOrigin()
+end
+
+function say(text)
+    if not ped or not DoesEntityExist(ped) then return end
+    pendingSay = { text = text, expires = GetGameTimer() + Config.SayDuration }
+    TriggerEvent('chat:addMessage', { color = { 255, 180, 80 }, args = { 'AI', text } })
+end
+
+CreateThread(function()
+    while true do
+        if Config.ShowHeadText and pendingSay and ped and DoesEntityExist(ped) and GetGameTimer() < pendingSay.expires then
+            local c = GetEntityCoords(ped)
+            DrawText3D(c.x, c.y, c.z + Config.SayHeight, pendingSay.text)
+            Wait(0)
+        else
+            Wait(300)
+        end
+    end
+end)
+
+-- /aiped 指令
+RegisterCommand('aiped', function(_, args)
+    local first = args[1]
+    if not first then
+        if ped and DoesEntityExist(ped) then
+            mode = 'follow'
+            chatMsg('AI 人物归队跟随')
+        else
+            spawnPed()
+        end
+        return
+    end
+
+    if first == 'del' then
+        deletePed()
+        chatMsg('AI 人物已删除')
+    elseif first == 'model' then
+        if args[2] then
+            spawnPed(args[2])
+        else
+            chatMsg(('当前模型 %s'):format(Config.PedModel))
+        end
+    else
+        if not (ped and DoesEntityExist(ped)) then
+            spawnPed()
+        end
+        local text = table.concat(args, ' ')
+        queueEvent({ type = 'user_text', text = text })
+        chatMsg(('你：~y~%s'):format(text))
+    end
+end, false)
+
+RegisterKeyMapping('aiped', '生成/跟随 AI 陪玩人物', 'keyboard', 'F10')
+
+-- 进游戏自动生成（剧情模式 / 进服都生效）
+CreateThread(function()
+    if not Config.AutoSpawn then return end
+    while not IsPlayerPlaying(PlayerId()) do Wait(500) end
+    Wait(Config.AutoSpawnDelayMs)
+    if not (ped and DoesEntityExist(ped)) then
+        spawnPed()
+    end
+end)
+
+-- F9 呼出说话框（NUI）：剧情模式没有聊天框也能聊
+RegisterCommand('aipedtalk', function()
+    if not (ped and DoesEntityExist(ped)) then
+        spawnPed()
+    end
+    SetNuiFocus(true, true)
+    SendNUIMessage({ action = 'open' })
+end, false)
+
+RegisterKeyMapping('aipedtalk', '和 AI 陪玩人物说话', 'keyboard', 'F9')
+
+RegisterNUICallback('say', function(data, cb)
+    SetNuiFocus(false, false)
+    SendNUIMessage({ action = 'close' })
+    local text = tostring((data and data.text) or '')
+    if text ~= '' then
+        queueEvent({ type = 'user_text', text = text })
+    end
+    cb({})
+end)
+
+RegisterNUICallback('close', function(_, cb)
+    SetNuiFocus(false, false)
+    cb({})
+end)

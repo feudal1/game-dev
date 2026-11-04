@@ -1,0 +1,11 @@
+**/vendor/
+**/build/
+*.log
+*.asi
+*.dll
+*.obj
+*.pdb
+*.lib
+*.exp
+__pycache__/
+*.pyc

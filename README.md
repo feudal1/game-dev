@@ -1,0 +1,39 @@
+# game-dev · 游戏二次开发
+
+自有游戏插件、桥接代码和部署经验集中在此；AI 大脑继续由独立的 `game-buddy` 仓库维护。
+
+| 路径 | 用途 |
+| --- | --- |
+| `gta5-story/` | GTA5 传承版剧情模式 AI 同伴，ScriptHookV C++ ASI 插件 |
+| `fivem/aiped/` | FiveM AI 同伴资源，含服务端 HTTP 中继 |
+| `fivem/aiped-map/` | FiveM 本地自由服出生点、配发车/武器 |
+| `docs/fivem-lessons.md` | FiveM 连接、出生、输入法、动作、部署经验 |
+| `docs/architecture.md` | 共用协议、线程约束和验收方法 |
+
+2026-11-04 将 fivem-ai-ped 工作区中的资源汇入本仓库，原仓库保留历史与回退。
+以后这两套游戏人物控制代码以这里为正本，避免两边重复开发。
+不提交原游戏、ScriptHookV 运行库/SDK、密钥、日志或本机许可证配置。
+
+## 剧情模式快速开始
+
+1. GTA5 传承版安装匹配的 ScriptHookV（本机 `1.0.3889.0`），仅故事模式。
+2. `cd gta5-story`，`powershell -ExecutionPolicy Bypass -File setup-deps.ps1`。
+3. 安装 VS2022 C++ Build Tools，执行 `build.cmd`。
+4. `powershell -ExecutionPolicy Bypass -File install.ps1 -GameDir 'G:\SteamLibrary\steamapps\common\Grand Theft Auto V'`。
+5. 启动 game-buddy，再从 Steam/Rockstar 启动 **GTA5 Legacy → 故事模式 → 读存档**。
+
+进入正常游戏后自动生成人物；**Ctrl+Alt+G** 使用 game-buddy 的中文输入窗和截图对话。
+**F10** 生成/归队跟随；**F11** 开关人物（关闭时删除插件自己生成的人物）。
+对 AI 说“上车”时优先使用玩家当前车辆的空副驾驶，其次空后座，绝不选驾驶位。
+同伴不画头顶字幕，回复和津风语音统一走 game-buddy；AI 回复自行决定下次唤醒时间。
+
+过场动画、主角切换和玩家死亡期间删除同伴并暂停上报，恢复正常游戏后再生成。
+任务进行中不进行远距离传送；个别任务对额外 NPC 敏感，可按 F11 暂时关闭。
+不修改原版存档、任务脚本、玩家钱/装备或出生点，也不把 FiveM 的配发车搬到故事模式。
+不使用 GTA Online。
+
+## 验证边界
+
+构建验证：`build.cmd`；原生动作/异步 HTTP 自测：`python tests/run.py`；AI 协议自测：`E:\code\game-buddy\app\selftest.py`。
+加载日志位于游戏目录 `asiloader.log`、`ScriptHookV.log`、`GameBuddyStory.log`。
+编译/安装成功不等于完成游戏内验收；需确认生成人物、对话、乘客上车、过场/切主角恢复。
