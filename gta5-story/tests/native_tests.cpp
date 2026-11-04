@@ -9,18 +9,25 @@ static std::vector<UINT64> args;
 static UINT64 result[8]{};
 static int freeSeats = 7, selectedSeat = -99, enterCalls = 0;
 static bool waypointActive = false, waypointExists = true, cutsceneActive = false;
-static int teleports = 0;
+static int teleports = 0, vehicleSpawns = 0, groundSpawns = 0;
+static bool playerInVehicle = true;
 static int climbs = 0;
 static bool mission = false;
 void nativeInit(UINT64 hash) { currentHash=hash; args.clear(); }
 void nativePush64(UINT64 value) { args.push_back(value); }
 PUINT64 nativeCall() {
     std::fill(std::begin(result),std::end(result),0);
+    if (currentHash==0x35B9E0803292B641 || currentHash==0xC0296A2EDF545E92 || currentHash==0x98A4EB5D89A0C952) result[0]=1;
+    if (currentHash==0x7DD959874C1FD534) {
+        assert(args.at(0)==100 && int(args.at(3))>=0);
+        selectedSeat=int(args.at(3)); ++vehicleSpawns; result[0]=9;
+    }
+    if (currentHash==0xD49F9B0955C367DE) { ++groundSpawns; result[0]=9; }
     if (currentHash==0xA33CDCCDA663159E) result[0]=mission;
     if (currentHash==0x991251AFC3981F84) result[0]=cutsceneActive;
     if (currentHash==0x06843DA7060A026B) ++teleports;
     if (currentHash==0x89D9FCC2435112F1) { assert(args.at(0)==9 && args.at(1)==1); ++climbs; }
-    if (currentHash==0x9A9112A0FE9A4713) result[0]=100; // player's current vehicle
+    if (currentHash==0x9A9112A0FE9A4713) result[0]=playerInVehicle ? 100 : 0; // player's current vehicle
     if (currentHash==0xA7C4F2C6E744A550) result[0]=3; // passenger count
     if (currentHash==0x22AC59A870E6A669) result[0]=(freeSeats & (1 << int(args.at(1)))) ? 1:0;
     if (currentHash==0xC20E50AA46D09CA8) { selectedSeat=int(args.at(3)); ++enterCalls; }
@@ -56,6 +63,15 @@ int main(int argc,char** argv) {
     assert(speedHistory.size()==181 && speedHistory.front().at==3000);
     recordSpeed(190000,10,true); assert(speedHistory.size()==1);
     speedHistory.clear();
+    // No HTTP worker or model response is needed to spawn in the player's car.
+    spawnCompanion(1); assert(companion==9 && vehicleSpawns==1 && selectedSeat==0 && groundSpawns==0);
+    removeCompanion(); freeSeats=6;
+    spawnCompanion(1); assert(companion==9 && vehicleSpawns==2 && selectedSeat==1);
+    removeCompanion(); freeSeats=0;
+    spawnCompanion(1); assert(companion==0 && vehicleSpawns==2 && groundSpawns==0);
+    playerInVehicle=false;
+    spawnCompanion(1); assert(companion==9 && groundSpawns==1);
+    playerInVehicle=true; freeSeats=7;
     companion=9;
     assert(snapshot(1)["context"]["cutscene"]==false);
     cutsceneActive=true; assert(snapshot(1)["context"]["cutscene"]==true); cutsceneActive=false;

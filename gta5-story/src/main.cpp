@@ -130,8 +130,23 @@ static void spawnCompanion(Ped player) {
     auto deadline = GetTickCount64()+5000;
     while (!STREAMING::HAS_MODEL_LOADED(model) && GetTickCount64()<deadline) WAIT(50);
     if (!STREAMING::HAS_MODEL_LOADED(model)) { log("Model load timed out"); return; }
-    auto p = ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(player, 1.5f, 1.5f, 0);
-    companion = PED::CREATE_PED(4, model, p.x,p.y,p.z,ENTITY::GET_ENTITY_HEADING(player), false,false);
+    // Local spawning must work even when the brain is unavailable.
+    auto vehicle = PED::GET_VEHICLE_PED_IS_IN(player,false);
+    if (vehicle) {
+        int passengerSeat = -1;
+        for (int seat=0;seat<VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(vehicle);++seat) {
+            if (VEHICLE::IS_VEHICLE_SEAT_FREE(vehicle,seat)) { passengerSeat=seat; break; }
+        }
+        if (passengerSeat<0) {
+            STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
+            log("Spawn deferred: no empty passenger seat");
+            return;
+        }
+        companion = PED::CREATE_PED_INSIDE_VEHICLE(vehicle,4,model,passengerSeat,false,false);
+    } else {
+        auto p = ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(player, 1.5f, 1.5f, 0);
+        companion = PED::CREATE_PED(4, model, p.x,p.y,p.z,ENTITY::GET_ENTITY_HEADING(player), false,false);
+    }
     STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
     if (!companion) { log("Companion creation failed"); return; }
     ENTITY::SET_ENTITY_AS_MISSION_ENTITY(companion,true,true);
