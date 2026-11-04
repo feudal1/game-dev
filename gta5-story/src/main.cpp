@@ -334,9 +334,9 @@ static void ScriptMain() {
         lastTick=GetTickCount64();
         auto p=ENTITY::GET_ENTITY_COORDS(player,true), q=ENTITY::GET_ENTITY_COORDS(companion,true);
         if (mode=="follow" && GetTickCount64()>=climbUntil && !PED::IS_PED_IN_ANY_VEHICLE(companion,true)) {
-            if (distance(p,q)>60 && !GAMEPLAY::GET_MISSION_FLAG()) {
-                auto nearby=ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(player,1.5f,1.5f,0);
-                ENTITY::SET_ENTITY_COORDS(companion,nearby.x,nearby.y,nearby.z,false,false,false,true);
+            if (distance(p,q)>60) {
+                // Wait for the player to come back rather than teleporting after them.
+                AI::TASK_STAND_STILL(companion,-1);
             } else if (distance(p,q)>3) AI::TASK_FOLLOW_TO_OFFSET_OF_ENTITY(companion,player,1.5f,-1.5f,0,2,-1,2,true);
         } else if (mode=="goto" && distance(q,destination)<2) mode="follow";
         auto state=snapshot(player); int health=ENTITY::GET_ENTITY_HEALTH(player);
