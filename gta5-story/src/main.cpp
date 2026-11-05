@@ -24,6 +24,16 @@ static unsigned epoch = 0;
 static bool bridgeActive = false;
 static Ped companion = 0;
 static Blip companionBlip = 0;
+static std::string companionModel = "a_f_y_hipster_02";
+static void loadCompanionModel(const char* iniPath) {
+    char name[128]{};
+    GetPrivateProfileStringA("Companion", "Model", "a_f_y_hipster_02", name, sizeof(name), iniPath);
+    std::string value(name);
+    bool valid=!value.empty() && value.size()<sizeof(name)-1 && std::all_of(value.begin(),value.end(),[](unsigned char c) {
+        return (c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') || c=='_';
+    });
+    companionModel=valid?value:"a_f_y_hipster_02";
+}
 static std::string mode = "follow";
 static Vector3 destination{};
 static bool enabled = true;
@@ -128,7 +138,11 @@ static void removeCompanion(bool deactivateBridge = true) {
     latestState = nullptr;
 }
 static void spawnCompanion(Ped player) {
-    Hash model = GAMEPLAY::GET_HASH_KEY(str("a_f_y_hipster_02"));
+    Hash model = GAMEPLAY::GET_HASH_KEY(str(companionModel));
+    if (!STREAMING::IS_MODEL_IN_CDIMAGE(model) || !STREAMING::IS_MODEL_VALID(model)) {
+        log("Companion model unavailable: "+companionModel+"; falling back to a_f_y_hipster_02");
+        model=GAMEPLAY::GET_HASH_KEY(str("a_f_y_hipster_02"));
+    }
     if (!STREAMING::IS_MODEL_IN_CDIMAGE(model) || !STREAMING::IS_MODEL_VALID(model)) return;
     STREAMING::REQUEST_MODEL(model);
     auto deadline = GetTickCount64()+5000;
@@ -299,6 +313,8 @@ static json snapshot(Ped player) {
 }
 
 static void ScriptMain() {
+    loadCompanionModel(".\\GameBuddyStory.ini");
+    log("Configured companion model: "+companionModel);
     // Background worker must never outlive this module; pin for process lifetime.
     HMODULE self; GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
                                   reinterpret_cast<LPCWSTR>(&httpWorker), &self);

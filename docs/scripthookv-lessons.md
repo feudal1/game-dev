@@ -1,5 +1,11 @@
 # ScriptHookV：安装与剧情模式 AI 同伴移植经验
 
+## 2026-11-05：自定义米浴同伴模型
+
+- 模型制作正本在 `E:\code\mod-making\gatamodmake`。米浴 PMX 经 MMD Tools / Sollumz 导出 Legacy 附加人物 `rice_buddy`，使用 RageOpenV 的 newmods 设备加载；不覆盖基础游戏 RPF，不替换街头 NPC。
+- ASI 从游戏目录 `GameBuddyStory.ini` 的 `[Companion] Model` 读取模型名；缺失/非法配置使用原 `a_f_y_hipster_02`，自定义模型未注册时记录日志并回退原人物。配置修改须重启游戏。
+- ASI build、原生策略与 WinHTTP 自测通过，覆盖自定义模型选择与未注册回退。模型包通过二进制回读并已安装，备份在 `E:\my_data\gta5-mod-backups\ricebuddy-20261105-100149`；尚未游戏内验收，不保证当前版本加载器、组件、动画与穿模效果。
+
 记录日期：2026-11-04。源码正本：`gta5-story/`，AI 大脑：独立 game-buddy 仓库。
 
 ## 1. 先分清运行环境

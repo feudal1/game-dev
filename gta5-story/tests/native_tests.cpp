@@ -15,6 +15,8 @@ static int climbs = 0;
 static bool mission = false;
 static bool attacker = false, visible = true;
 static int shots = 0;
+static bool addonMissing = false;
+static Hash spawnedModel = 0;
 void nativeInit(UINT64 hash) { currentHash=hash; args.clear(); }
 void nativePush64(UINT64 value) { args.push_back(value); }
 PUINT64 nativeCall() {
@@ -23,8 +25,11 @@ PUINT64 nativeCall() {
     if (currentHash==0xFCDFF7B72D23A1AC) result[0]=visible;
     if (currentHash==0x08DA95E8298AE772) { assert(args.at(0)==9 && args.at(1)==20 && args.at(2)==3000); ++shots; }
     if (currentHash==0x35B9E0803292B641 || currentHash==0xC0296A2EDF545E92 || currentHash==0x98A4EB5D89A0C952) result[0]=1;
+    if (currentHash==0xD24D37CC275948CC) result[0]=std::string(reinterpret_cast<char*>(args.at(0)))=="rice_buddy"?2:1;
+    if (currentHash==0x35B9E0803292B641 && args.at(0)==2 && addonMissing) result[0]=0;
     if (currentHash==0x7DD959874C1FD534) {
         assert(args.at(0)==100 && int(args.at(3))>=0);
+        spawnedModel=static_cast<Hash>(args.at(2));
         selectedSeat=int(args.at(3)); ++vehicleSpawns; result[0]=9;
     }
     if (currentHash==0xD49F9B0955C367DE) { ++groundSpawns; result[0]=9; }
@@ -58,6 +63,14 @@ int worldGetAllVehicles(int*,int) { return 0; }
 int worldGetAllPeds(int* peds,int) { peds[0]=1; peds[1]=9; peds[2]=20; return 3; }
 
 int main(int argc,char** argv) {
+    { std::ofstream ini("model-test.ini"); ini << "[Companion]\nModel=rice_buddy\n"; }
+    loadCompanionModel(".\\model-test.ini"); assert(companionModel=="rice_buddy");
+    spawnCompanion(1); assert(companion==9 && spawnedModel==2); removeCompanion();
+    addonMissing=true;
+    spawnCompanion(1); assert(companion==9 && spawnedModel==1); removeCompanion();
+    addonMissing=false; vehicleSpawns=0;
+    DeleteFileA("model-test.ini");
+    loadCompanionModel(".\\model-test.ini"); assert(companionModel=="a_f_y_hipster_02");
     recordSpeed(1000,120,true); recordSpeed(1500,999,true);
     recordSpeed(2000,60,true); recordSpeed(3000,0,false);
     auto history=speedTimeline(3000);
