@@ -139,8 +139,12 @@ static void removeCompanion(bool deactivateBridge = true) {
 }
 static void spawnCompanion(Ped player) {
     Hash model = GAMEPLAY::GET_HASH_KEY(str(companionModel));
-    if (!STREAMING::IS_MODEL_IN_CDIMAGE(model) || !STREAMING::IS_MODEL_VALID(model)) {
-        log("Companion model unavailable: "+companionModel+"; falling back to a_f_y_hipster_02");
+    bool inCdImage = STREAMING::IS_MODEL_IN_CDIMAGE(model);
+    bool valid = STREAMING::IS_MODEL_VALID(model);
+    if (!inCdImage || !valid) {
+        log("Companion model unavailable: "+companionModel+"; in_cdimage="+
+            (inCdImage ? "true" : "false")+" valid="+(valid ? "true" : "false")+
+            "; falling back to a_f_y_hipster_02");
         model=GAMEPLAY::GET_HASH_KEY(str("a_f_y_hipster_02"));
     }
     if (!STREAMING::IS_MODEL_IN_CDIMAGE(model) || !STREAMING::IS_MODEL_VALID(model)) return;
