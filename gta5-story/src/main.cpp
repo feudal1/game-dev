@@ -139,18 +139,20 @@ static void removeCompanion(bool deactivateBridge = true) {
 }
 static void spawnCompanion(Ped player) {
     Hash model = GAMEPLAY::GET_HASH_KEY(str(companionModel));
-    bool inCdImage = STREAMING::IS_MODEL_IN_CDIMAGE(model);
-    bool valid = STREAMING::IS_MODEL_VALID(model);
-    if (!inCdImage || !valid) {
-        log("Companion model unavailable: "+companionModel+"; in_cdimage="+
-            (inCdImage ? "true" : "false")+" valid="+(valid ? "true" : "false")+
-            "; falling back to a_f_y_hipster_02");
-        model=GAMEPLAY::GET_HASH_KEY(str("a_f_y_hipster_02"));
-    }
-    if (!STREAMING::IS_MODEL_IN_CDIMAGE(model) || !STREAMING::IS_MODEL_VALID(model)) return;
+    // Streamed DLC peds may report in_cdimage=false; try loading first.
     STREAMING::REQUEST_MODEL(model);
     auto deadline = GetTickCount64()+5000;
     while (!STREAMING::HAS_MODEL_LOADED(model) && GetTickCount64()<deadline) WAIT(50);
+    if (!STREAMING::HAS_MODEL_LOADED(model)) {
+        log("Companion model unavailable: "+companionModel+"; in_cdimage="+
+            (STREAMING::IS_MODEL_IN_CDIMAGE(model) ? "true" : "false")+" valid="+
+            (STREAMING::IS_MODEL_VALID(model) ? "true" : "false")+
+            "; falling back to a_f_y_hipster_02");
+        model=GAMEPLAY::GET_HASH_KEY(str("a_f_y_hipster_02"));
+        STREAMING::REQUEST_MODEL(model);
+        deadline = GetTickCount64()+5000;
+        while (!STREAMING::HAS_MODEL_LOADED(model) && GetTickCount64()<deadline) WAIT(50);
+    }
     if (!STREAMING::HAS_MODEL_LOADED(model)) { log("Model load timed out"); return; }
     // Local spawning must work even when the brain is unavailable.
     auto vehicle = PED::GET_VEHICLE_PED_IS_IN(player,false);

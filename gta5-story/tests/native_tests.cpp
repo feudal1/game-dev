@@ -24,9 +24,9 @@ PUINT64 nativeCall() {
     if (currentHash==0x4859F1FC66A6278E) result[0]=attacker;
     if (currentHash==0xFCDFF7B72D23A1AC) result[0]=visible;
     if (currentHash==0x08DA95E8298AE772) { assert(args.at(0)==9 && args.at(1)==20 && args.at(2)==3000); ++shots; }
-    if (currentHash==0x35B9E0803292B641 || currentHash==0xC0296A2EDF545E92 || currentHash==0x98A4EB5D89A0C952) result[0]=1;
+    if (currentHash==0x35B9E0803292B641 || currentHash==0xC0296A2EDF545E92) result[0]=1;
+    if (currentHash==0x98A4EB5D89A0C952) result[0]=(addonMissing && args.at(0)==2) ? 0 : 1; // HAS_MODEL_LOADED
     if (currentHash==0xD24D37CC275948CC) result[0]=std::string(reinterpret_cast<char*>(args.at(0)))=="rice_buddy"?2:1;
-    if (currentHash==0x35B9E0803292B641 && args.at(0)==2 && addonMissing) result[0]=0;
     if (currentHash==0x7DD959874C1FD534) {
         assert(args.at(0)==100 && int(args.at(3))>=0);
         spawnedModel=static_cast<Hash>(args.at(2));
