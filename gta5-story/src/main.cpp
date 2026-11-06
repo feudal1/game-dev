@@ -40,6 +40,21 @@ static bool enabled = true;
 static bool cutscenePaused = false;
 static ULONGLONG climbUntil = 0;
 static ULONGLONG shootUntil = 0;
+static const char* const kWeaponWhitelist[] = {
+    "WEAPON_PISTOL","WEAPON_COMBATPISTOL","WEAPON_APPISTOL","WEAPON_STUNGUN","WEAPON_FLAREGUN",
+    "WEAPON_GADGETPISTOL","WEAPON_MARKSMANPISTOL","WEAPON_REVOLVER","WEAPON_DOUBLEACTION",
+    "WEAPON_CERAMICPISTOL","WEAPON_NAVYREVOLVER","WEAPON_GOLDENREVOLVER",
+    "WEAPON_MICROSMG","WEAPON_SMG","WEAPON_ASSAULTSMG","WEAPON_COMBATPDW","WEAPON_MACHINEPISTOL",
+    "WEAPON_MINISMG","WEAPON_GUSENBERG",
+    "WEAPON_PUMPSHOTGUN","WEAPON_SAWNOFFSHOTGUN","WEAPON_ASSAULTSHOTGUN","WEAPON_BULLPUPSHOTGUN",
+    "WEAPON_HEAVYSHOTGUN","WEAPON_DBSHOTGUN","WEAPON_AUTOSHOTGUN","WEAPON_COMBATSHOTGUN",
+    "WEAPON_ASSAULTRIFLE","WEAPON_CARBINERIFLE","WEAPON_ADVANCEDRIFLE","WEAPON_SPECIALCARBINE",
+    "WEAPON_BULLPUPRIFLE","WEAPON_COMPACTRIFLE","WEAPON_MACHINEGUN",
+    "WEAPON_SNIPERRIFLE","WEAPON_HEAVYSNIPER","WEAPON_MARKSMANRIFLE",
+    "WEAPON_RPG","WEAPON_GRENADELAUNCHER","WEAPON_MINIGUN","WEAPON_RAILGUN","WEAPON_HOMINGLAUNCHER"
+};
+static std::string companionWeapon;
+static Hash companionWeaponHash = 0;
 struct SpeedSample { ULONGLONG at; int kmh; bool inVehicle; };
 static std::deque<SpeedSample> speedHistory;
 static void recordSpeed(ULONGLONG now, int kmh, bool inVehicle) {
@@ -131,6 +146,8 @@ static void removeCompanion(bool deactivateBridge = true) {
     if (companion && ENTITY::DOES_ENTITY_EXIST(companion)) PED::DELETE_PED(&companion);
     companion = 0;
     climbUntil = 0;
+    companionWeapon.clear();
+    companionWeaponHash = 0;
     std::lock_guard<std::mutex> guard(bridgeMutex);
     if (deactivateBridge) bridgeActive = false;
     ++epoch;
@@ -240,10 +257,32 @@ static void execute(const json& c, Ped player) {
             if (d<best && ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY(companion,candidate,17)) { best=d; target=candidate; }
         }
         if (!target) { log("Shoot rejected: no visible attacker within 60m"); return; }
-        WEAPON::GIVE_WEAPON_TO_PED(companion,GAMEPLAY::GET_HASH_KEY(str("WEAPON_PISTOL")),60,false,true);
+        // Keep a weapon the AI asked for; only arm a pistol when completely unarmed.
+        if (WEAPON::GET_SELECTED_PED_WEAPON(companion)==GAMEPLAY::GET_HASH_KEY(str("WEAPON_UNARMED")))
+            WEAPON::GIVE_WEAPON_TO_PED(companion,GAMEPLAY::GET_HASH_KEY(str("WEAPON_PISTOL")),60,false,true);
         AI::TASK_SHOOT_AT_ENTITY(companion,target,3000,GAMEPLAY::GET_HASH_KEY(str("FIRING_PATTERN_BURST_FIRE_PISTOL")));
         shootUntil=GetTickCount64()+3000; mode="shoot";
         log("Shooting at visible attacker");
+    }
+    else if (action=="give_weapon") {
+        if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion) || PED::IS_PED_IN_ANY_VEHICLE(companion,false)) return;
+        std::string w=c.value("weapon","");
+        Hash wh=0;
+        for (const char* name:kWeaponWhitelist) if (w==name) { wh=GAMEPLAY::GET_HASH_KEY(const_cast<char*>(name)); break; }
+        if (!wh) { log("Weapon rejected: "+w); return; }
+        int ammo=std::clamp(c.value("ammo",250),1,9999);
+        WEAPON::GIVE_WEAPON_TO_PED(companion,wh,ammo,false,false);
+        WEAPON::SET_CURRENT_PED_WEAPON(companion,wh,true);
+        companionWeapon=w; companionWeaponHash=wh;
+        log("Gave "+w+" ammo="+std::to_string(ammo));
+    }
+    else if (action=="heal") {
+        int max=ENTITY::GET_ENTITY_MAX_HEALTH(player), cur=ENTITY::GET_ENTITY_HEALTH(player);
+        int amount=std::clamp(c.value("amount",0),0,100000);
+        int target=amount?std::min(max,cur+amount):max;
+        if (target<=cur) { log("Heal rejected: already at full health"); return; }
+        ENTITY::SET_ENTITY_HEALTH(player,target);
+        log("Healed player "+std::to_string(cur)+"->"+std::to_string(target));
     }
     else if (action=="follow") { if (mode=="shoot") AI::CLEAR_PED_TASKS(companion); mode="follow"; }
     else if (action=="stop") { mode="stop"; AI::CLEAR_PED_TASKS(companion); AI::TASK_STAND_STILL(companion,-1); }
@@ -286,16 +325,22 @@ static json snapshot(Ped player) {
     int speed=int(ENTITY::GET_ENTITY_SPEED(player)*3.6f);
     auto v=PED::GET_VEHICLE_PED_IS_IN(player,false);
     recordSpeed(now,speed,bool(v));
+    json weaponJson=nullptr;
+    if (hasCompanion && companionWeaponHash && WEAPON::HAS_PED_GOT_WEAPON(companion,companionWeaponHash,false))
+        weaponJson=companionWeapon;
     json state={{"you",{{"pos",position(p)},{"health",ENTITY::GET_ENTITY_HEALTH(player)/2},
         {"speed",speed},{"speed_history",speedTimeline(now)},{"wanted",PLAYER::GET_PLAYER_WANTED_LEVEL(PLAYER::PLAYER_ID())}}},
         {"ped",{{"pos",position(q)},{"health",hasCompanion?ENTITY::GET_ENTITY_HEALTH(companion)/2:0},
             {"dist",hasCompanion?distance(p,q):-1},{"mode",hasCompanion?mode:"paused"},
             {"in_vehicle",hasCompanion && bool(PED::IS_PED_IN_ANY_VEHICLE(companion,false))},
+            {"weapon",weaponJson},
             {"shooting",hasCompanion && bool(PED::IS_PED_SHOOTING(companion))}}},
         {"context",{{"source","gta5-story"},{"game","GTA5 Legacy story mode"},
             {"cutscene",bool(CUTSCENE::IS_CUTSCENE_ACTIVE())},
             {"shoot_help","shoot: 徒步时向60米内可见且正与玩家/同伴战斗的最近敌人开火3秒；没有目标则拒绝，不接受任意人物目标。ped.shooting表示实际开火状态，指令不代表命中。stop停止，follow恢复跟随。"},
             {"climb_help","支持动：[{\"action\":\"climb\"}]，在人物靠近可攀爬矮墙/栏杆时尝试翻越；不是穿墙，不能翻任意高墙，动作是否成功以之后状态为准。"},
+            {"weapon_help","give_weapon: 徒步时给同伴发放白名单枪械并立即手持；参数 weapon=武器名（WEAPON_PISTOL/COMBATPISTOL/REVOLVER/APPISTOL/SMG/ASSAULTSMG/MICROSMG/PUMPSHOTGUN/ASSAULTSHOTGUN/ASSAULTRIFLE/CARBINERIFLE/SPECIALCARBINE/BULLPUPRIFLE/COMPACTRIFLE/SNIPERRIFLE/HEAVYSNIPER/MARKSMANRIFLE/RPG/GRENADELAUNCHER/MINIGUN/RAILGUN/HOMINGLAUNCHER/STUNGUN 等），ammo=弹药量可选默认250；乘车或名单外武器会被拒绝。ped.weapon 为当前持枪名，null 表示未持枪。"},
+            {"heal_help","heal: 给玩家回血；不带参数回满生命，amount 可指定回血点数不超过上限；玩家死亡或过场时不可用。"},
             {"zone",ZONE::GET_NAME_OF_ZONE(p.x,p.y,p.z)}, {"mission",bool(GAMEPLAY::GET_MISSION_FLAG())}}}};
     if (v) state["you"]["in_vehicle"]=VEHICLE::GET_DISPLAY_NAME_FROM_VEHICLE_MODEL(ENTITY::GET_ENTITY_MODEL(v));
     Hash street=0,crossing=0; PATHFIND::GET_STREET_NAME_AT_COORD(p.x,p.y,p.z,&street,&crossing);

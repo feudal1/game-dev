@@ -17,6 +17,18 @@ static bool attacker = false, visible = true;
 static int shots = 0;
 static bool addonMissing = false;
 static Hash spawnedModel = 0;
+static int weaponGiven = 0, weaponEquipped = 0, healthSets = 0;
+static UINT64 lastWeaponHash = 0;
+static int lastAmmo = 0, lastHealthSet = 0;
+static int pedHealth = 100, pedMaxHealth = 200;
+static UINT64 selectedWeapon = 0;
+static bool hasWeapon = false;
+static UINT64 joaat(const char* s) {
+    UINT32 h = 0;
+    for (const char* p = s; *p; ++p) { h += (UINT8)*p; h += h << 10; h ^= h >> 6; }
+    h += h << 3; h ^= h >> 11; h += h << 15;
+    return h;
+}
 void nativeInit(UINT64 hash) { currentHash=hash; args.clear(); }
 void nativePush64(UINT64 value) { args.push_back(value); }
 PUINT64 nativeCall() {
@@ -25,8 +37,15 @@ PUINT64 nativeCall() {
     if (currentHash==0xFCDFF7B72D23A1AC) result[0]=visible;
     if (currentHash==0x08DA95E8298AE772) { assert(args.at(0)==9 && args.at(1)==20 && args.at(2)==3000); ++shots; }
     if (currentHash==0x35B9E0803292B641 || currentHash==0xC0296A2EDF545E92) result[0]=1;
-    if (currentHash==0x98A4EB5D89A0C952) result[0]=(addonMissing && args.at(0)==2) ? 0 : 1; // HAS_MODEL_LOADED
-    if (currentHash==0xD24D37CC275948CC) result[0]=std::string(reinterpret_cast<char*>(args.at(0)))=="rice_buddy"?2:1;
+    if (currentHash==0x98A4EB5D89A0C952) result[0]=(addonMissing && args.at(0)==joaat("rice_buddy")) ? 0 : 1; // HAS_MODEL_LOADED
+    if (currentHash==0xD24D37CC275948CC) result[0]=joaat(reinterpret_cast<char*>(args.at(0))); // GET_HASH_KEY
+    if (currentHash==0xBF0FD6E56C964FCB) { ++weaponGiven; lastWeaponHash=args.at(1); lastAmmo=int(args.at(2)); }
+    if (currentHash==0xADF692B254977C0C) { ++weaponEquipped; }
+    if (currentHash==0x8DECB02F88F428BC) result[0]=hasWeapon?1:0; // HAS_PED_GOT_WEAPON
+    if (currentHash==0x0A6DB4965674D243) result[0]=selectedWeapon; // GET_SELECTED_PED_WEAPON
+    if (currentHash==0x15D757606D170C3C) result[0]=pedMaxHealth; // GET_ENTITY_MAX_HEALTH
+    if (currentHash==0x6B76DC1F3AE6E6A3) { lastHealthSet=int(args.at(1)); ++healthSets; } // SET_ENTITY_HEALTH
+    if (currentHash==0xEEF059FAD016D209) result[0]=pedHealth; // GET_ENTITY_HEALTH
     if (currentHash==0x7DD959874C1FD534) {
         assert(args.at(0)==100 && int(args.at(3))>=0);
         spawnedModel=static_cast<Hash>(args.at(2));
@@ -65,9 +84,9 @@ int worldGetAllPeds(int* peds,int) { peds[0]=1; peds[1]=9; peds[2]=20; return 3;
 int main(int argc,char** argv) {
     { std::ofstream ini("model-test.ini"); ini << "[Companion]\nModel=rice_buddy\n"; }
     loadCompanionModel(".\\model-test.ini"); assert(companionModel=="rice_buddy");
-    spawnCompanion(1); assert(companion==9 && spawnedModel==2); removeCompanion();
+    spawnCompanion(1); assert(companion==9 && spawnedModel==joaat("rice_buddy")); removeCompanion();
     addonMissing=true;
-    spawnCompanion(1); assert(companion==9 && spawnedModel==1); removeCompanion();
+    spawnCompanion(1); assert(companion==9 && spawnedModel==joaat("a_f_y_hipster_02")); removeCompanion();
     addonMissing=false; vehicleSpawns=0;
     DeleteFileA("model-test.ini");
     loadCompanionModel(".\\model-test.ini"); assert(companionModel=="a_f_y_hipster_02");
@@ -109,6 +128,28 @@ int main(int argc,char** argv) {
     cutsceneActive=false;
     execute({{"action","climb"}},1); assert(climbs==1 && mode=="follow");
     execute({{"action","climb"}},1); assert(climbs==1);
+    // give_weapon: whitelist enforced, weapon equipped, reported in snapshot.
+    weaponGiven=0; weaponEquipped=0; healthSets=0; pedHealth=40; pedMaxHealth=200;
+    execute({{"action","give_weapon"},{"weapon","WEAPON_NUKE"}},1);
+    assert(weaponGiven==0);
+    execute({{"action","give_weapon"},{"weapon","WEAPON_ASSAULTRIFLE"},{"ammo",300}},1);
+    assert(weaponGiven==1 && weaponEquipped==1 && lastWeaponHash==joaat("WEAPON_ASSAULTRIFLE") && lastAmmo==300);
+    assert(companionWeapon=="WEAPON_ASSAULTRIFLE");
+    hasWeapon=true;
+    assert(snapshot(1)["ped"]["weapon"]=="WEAPON_ASSAULTRIFLE");
+    hasWeapon=false;
+    assert(snapshot(1)["ped"]["weapon"].is_null());
+    hasWeapon=true;
+    selectedWeapon=joaat("WEAPON_ASSAULTRIFLE"); attacker=true; visible=true;
+    int givenBefore=weaponGiven;
+    execute({{"action","shoot"}},1);
+    assert(shots==2 && weaponGiven==givenBefore); // issued weapon is kept, no pistol override
+    attacker=false; selectedWeapon=0; companionWeapon.clear(); companionWeaponHash=0; hasWeapon=false;
+    // heal: full restore by default, amount capped at max, full health rejected.
+    pedHealth=200; execute({{"action","heal"}},1); assert(healthSets==0);
+    pedHealth=40; execute({{"action","heal"}},1); assert(healthSets==1 && lastHealthSet==200);
+    pedHealth=190; execute({{"action","heal"},{"amount",50}},1); assert(healthSets==2 && lastHealthSet==200);
+    pedHealth=100; execute({{"action","heal"},{"amount",30}},1); assert(healthSets==3 && lastHealthSet==130);
     assert(snapshot(1)["context"]["waypoint"].is_null());
     waypointActive=true;
     auto mapState=snapshot(1);
