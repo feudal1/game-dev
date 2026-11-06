@@ -328,6 +328,13 @@ static void ScriptMain() {
         else { workerStarted=false; log("Cannot start HTTP worker"); }
     }
     log("Loaded: F10 spawn/follow, F11 toggle. Chat: Ctrl+Alt+G");
+    // One-shot registration probe: distinguishes DLC mechanism failure from a bad pack.
+    for (const char* probe : {"rice_buddy", "superman", "vito_mafia", "a_f_y_hipster_02"}) {
+        Hash h = GAMEPLAY::GET_HASH_KEY(const_cast<char*>(probe));
+        log(std::string("Probe ") + probe + ": in_cdimage=" +
+            (STREAMING::IS_MODEL_IN_CDIMAGE(h) ? "true" : "false") + " valid=" +
+            (STREAMING::IS_MODEL_VALID(h) ? "true" : "false"));
+    }
     ULONGLONG readyAt=GetTickCount64()+5000, lastTick=0;
     Ped lastPlayer=0; int lastHealth=0;
     while (true) {

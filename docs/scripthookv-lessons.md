@@ -122,6 +122,14 @@ F11 关闭的是游戏人物；任务栏 AI陪玩总开关控制自主发言，�
 有 Loaded 没人物则查模型/暂停状态；人物正常但不回复才查 8809、game-buddy 日志与模型请求。
 最后做副驾上车、F11/F10、切主角、过场、死亡恢复和网络断线测试。
 
+## 2026-11-06：Rice 陪玩 DLC 注册排查（进行中）
+
+- GameBuddyStory.log 时间戳是 `GetTickCount64`（开机毫秒），不是进程内秒数；按 uptime 换算可确认末尾记录属于本次运行。`ScriptHookV.log` 的 `Launching main()` 与 log 的 `Configured/Loaded` 对应，插件与日志链路正常。
+- AddonPeds 式 DLC（dlcpacks:/ricebuddy/dlc.rpf + setup2/appdata + `user:/UserMods/ap_m.xml`）在 RageOpenV newmods 下：dlclist 生效、dlc.rpf 被打开并读完 TOC（约 144 字节后关闭），但没有任何 `o_ricebuddy:/peds.rpf` 或 `user:` 访问，`IS_MODEL_IN_CDIMAGE/IS_MODEL_VALID` 双 false——注册在 setup2/appdata 阶段中断。
+- 怀疑点：打包 XML 缺 UTF-8 BOM（零售/参考包均有）；setup2 缺现代字段。已补 BOM 与 `startupScript/scriptCallstackSize/isLevelPack/dependencyPackHash/requiredVersion/subPackCount`，order 改 1。
+- 诊断探针：ASI 启动时对 rice_buddy/superman/vito_mafia/a_f_y_hipster_02 打一行 in_cdimage/valid；另把 AddonPeds 参考 dlc.rpf 原样装为 `dlcpacks:/addonpeds/`（superman/vito_mafia 已写入 ap_m.xml），用于区分「DLC 机制失效」与「自打包 RPF 被拒」。探针清单见备份目录 `ricebuddy-20261106-092411/probe-additions.txt`。
+- 结论待游戏内运行验证；编译/原生/HTTP 自测通过不等于注册成功。
+
 ## 10. 仓库边界
 
 源码、构建/安装脚本、测试和经验入 game-dev；游戏大脑保持 game-buddy 独立。
