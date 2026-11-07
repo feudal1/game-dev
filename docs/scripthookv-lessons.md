@@ -184,3 +184,17 @@ SDK、官方运行包、第三方头文件下载缓存放 ignored vendor，编�
 
 - shoot 动作在 ScriptMain 线程筛选60米内可见、正在与玩家或同伴交战的最近人物；排除玩家、同伴和死亡实体，无目标拒绝。徒步时给自有同伴手枪并射击3秒，随后恢复跟随；stop停止，follow取消射击并跟随。ped.shooting回传实际开火状态，不代表命中或击杀。
 - build.cmd、tests/run.py通过（无敌人/遮挡拒绝、目标选择和射击参数）；game-buddy selftest通过。GTA5正在运行，未替换ASI，尚未游戏内验收。
+
+## 2026-11-07：首次 DLC 整模型替换成功（Karen 换 Michael）
+
+- 目标：把故事模式 Michael 整个换成 Karen 女子模型（替换式 mod，非衣柜微调）。来源 `E:\edge下载\karen_mod`，按 DLC 方式重打包。
+- **pymateria 打包被游戏拒绝**：`export_rpf` 产出的 RPF 能被 pymateria/GTAUtil 读回，但游戏只打开 `dlcpacks:/<pack>/dlc.rpf` 读 TOC 后丢弃，内容设备（`dlc_<pack>:`/`o_<pack>:`）从不挂载。对照实验：AddonPeds 参考包原样安装能挂载 `o_addonpeds:/peds.rpf`，同内容用 pymateria 重打的包被拒——**之前 ricebuddy 等自制包失败的第二个根因**（第一个是 newmods dlcpacks 设备不被 DLC 管理器接受）。
+- **可用打包器**：`vendor/gtautil/GTAUtil.exe createarchive -i <目录> -o <输出目录> -n dlc`（RageLib）产出正规 RPF7 NG 加密归档（magic `RPF7`、encryption `0x0FEFFF`），嵌套 `.rpf` 自动作为 archive 条目。输出目录必须先存在，否则 DirectoryNotFound。pymateria 仍可用于解析/导出单文件，但不能用于最终打包。
+- **整模型替换 DLC 配方**（与 AddonPeds 式 ped 包不同，用 `EXTRACONTENT_LEVEL_PACK`）：
+  - 外层 `dlc.rpf` 含 `setup2.xml` + `content.xml` + `x64/models/cdimages/<pack>.rpf`；内层 rpf 放 `player_zero.yft/.ymt` 和 `player_zero/` 下全部 `.ydd/.ytd`。
+  - `setup2.xml`：`deviceName=dlc_<pack>`、`datFile=content.xml`、`nameHash=<pack>`、`type=EXTRACONTENT_LEVEL_PACK`、`isLevelPack=true`、order 取未占用值（本次 527）、`contentChangeSetGroups` 挂 `GROUP_EARLY_ON`/`GROUP_UPDATE_STREAMING` 两组。
+  - `content.xml`：`dataFiles` 一项 `filename=dlc_<pack>:/%PLATFORM%/models/cdimages/<pack>.rpf`、`fileType=RPF_FILE`、`overlay/persistent=true`、`disabled=true`；`contentChangeSets` 里 `CCS_<pack>_STREAMING` 的 `filesToEnable` 指回该路径。
+  - 两个 XML 都要 UTF-8 BOM。
+  - 安装到真实目录 `update/x64/dlcpacks/<pack>/dlc.rpf`（不能放 `newmods/dlcpacks/`），`newmods/common/data/dlclist.xml` 追加 `<Item>dlcpacks:/<pack>/</Item>`。
+- **验收**：游戏内故事模式 Michael 整体变为 Karen 模型，2026-11-07 用户确认成功——本项目首个经 DLC 覆盖生效的主角模型替换。日志标志与 FIZEEK 相同：`Opening archive dlc_karen:/x64/models/cdimages/karen.rpf`。
+- 注意：dlclist 里注册了但 `update/x64/dlcpacks/` 下不存在的包名（如改名后的 `newmike`）可能参与启动崩溃，测试前保持注册项与目录一一对应；pymateria 残次包 `karen/dlc.rpf.pymateria-bak` 已确认无效，勿复用。
