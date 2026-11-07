@@ -227,9 +227,18 @@ static void recallCompanion(Ped player) {
         return;
     }
     mode="follow";
-    // Do not teleport during missions; resume ordinary following instead.
-    if (GAMEPLAY::GET_MISSION_FLAG()) return;
     AI::CLEAR_PED_TASKS_IMMEDIATELY(companion);
+    auto vehicle=PED::GET_VEHICLE_PED_IS_IN(player,false);
+    if (vehicle) {
+        if (PED::IS_PED_IN_VEHICLE(companion,vehicle,false)) { log("Companion recalled"); return; }
+        for (int seat=0;seat<VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(vehicle);++seat) {
+            if (VEHICLE::IS_VEHICLE_SEAT_FREE(vehicle,seat)) {
+                PED::SET_PED_INTO_VEHICLE(companion,vehicle,seat);
+                log("Companion warped into vehicle seat "+std::to_string(seat));
+                return;
+            }
+        }
+    }
     auto nearby=ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(player,1.5f,1.5f,0);
     ENTITY::SET_ENTITY_COORDS(companion,nearby.x,nearby.y,nearby.z,false,false,false,true);
     log("Companion recalled");
@@ -237,7 +246,7 @@ static void recallCompanion(Ped player) {
 static void execute(const json& c, Ped player) {
     if (!c.is_object()) return;
     std::string action = c.value("action", "");
-    if (action=="recall" || action=="spawn" || action=="respawn") recallCompanion(player);
+    if (action=="recall" || action=="spawn" || action=="respawn" || action=="teleport") recallCompanion(player);
     else if (action=="climb") {
         if (PED::IS_PED_IN_ANY_VEHICLE(companion,false) || GetTickCount64()<climbUntil) return;
         AI::TASK_CLIMB(companion,true);
@@ -341,6 +350,7 @@ static json snapshot(Ped player) {
             {"climb_help","支持动：[{\"action\":\"climb\"}]，在人物靠近可攀爬矮墙/栏杆时尝试翻越；不是穿墙，不能翻任意高墙，动作是否成功以之后状态为准。"},
             {"weapon_help","give_weapon: 徒步时给同伴发放白名单枪械并立即手持；参数 weapon=武器名（WEAPON_PISTOL/COMBATPISTOL/REVOLVER/APPISTOL/SMG/ASSAULTSMG/MICROSMG/PUMPSHOTGUN/ASSAULTSHOTGUN/ASSAULTRIFLE/CARBINERIFLE/SPECIALCARBINE/BULLPUPRIFLE/COMPACTRIFLE/SNIPERRIFLE/HEAVYSNIPER/MARKSMANRIFLE/RPG/GRENADELAUNCHER/MINIGUN/RAILGUN/HOMINGLAUNCHER/STUNGUN 等），ammo=弹药量可选默认250；乘车或名单外武器会被拒绝。ped.weapon 为当前持枪名，null 表示未持枪。"},
             {"heal_help","heal: 给玩家回血；不带参数回满生命，amount 可指定回血点数不超过上限；玩家死亡或过场时不可用。"},
+            {"recall_help","recall/teleport: 把你瞬移到玩家身边；玩家在车内时直接坐进空副驾驶/后座，车满或玩家徒步时落在玩家旁边地面；任务中也可用；人物缺失时重新生成。"},
             {"zone",ZONE::GET_NAME_OF_ZONE(p.x,p.y,p.z)}, {"mission",bool(GAMEPLAY::GET_MISSION_FLAG())}}}};
     if (v) state["you"]["in_vehicle"]=VEHICLE::GET_DISPLAY_NAME_FROM_VEHICLE_MODEL(ENTITY::GET_ENTITY_MODEL(v));
     Hash street=0,crossing=0; PATHFIND::GET_STREET_NAME_AT_COORD(p.x,p.y,p.z,&street,&crossing);

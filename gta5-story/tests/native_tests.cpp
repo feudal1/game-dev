@@ -10,6 +10,8 @@ static UINT64 result[8]{};
 static int freeSeats = 7, selectedSeat = -99, enterCalls = 0;
 static bool waypointActive = false, waypointExists = true, cutsceneActive = false;
 static int teleports = 0, vehicleSpawns = 0, groundSpawns = 0;
+static int warps = 0, warpSeat = -1;
+static bool companionInVehicle = false;
 static bool playerInVehicle = true;
 static int climbs = 0;
 static bool mission = false;
@@ -55,6 +57,8 @@ PUINT64 nativeCall() {
     if (currentHash==0xA33CDCCDA663159E) result[0]=mission;
     if (currentHash==0x991251AFC3981F84) result[0]=cutsceneActive;
     if (currentHash==0x06843DA7060A026B) ++teleports;
+    if (currentHash==0xA3EE4A07279BB9DB) result[0]=companionInVehicle?1:0; // IS_PED_IN_VEHICLE
+    if (currentHash==0xF75B0D629E1C063D) { ++warps; warpSeat=int(args.at(2)); } // SET_PED_INTO_VEHICLE
     if (currentHash==0x89D9FCC2435112F1) { assert(args.at(0)==9 && args.at(1)==1); ++climbs; }
     if (currentHash==0x9A9112A0FE9A4713) result[0]=playerInVehicle ? 100 : 0; // player's current vehicle
     if (currentHash==0xA7C4F2C6E744A550) result[0]=3; // passenger count
@@ -170,10 +174,23 @@ int main(int argc,char** argv) {
     execute({{"action","follow"}},1); assert(mode=="follow");
     execute({{"action","stop"}},1); assert(mode=="stop");
     execute({{"action","wander"}},1); assert(mode=="wander");
-    execute({{"action","recall"}},1); assert(mode=="follow" && teleports==1);
+    // recall warps into a free passenger seat; teleport alias works; missions no longer block.
+    freeSeats=7; companionInVehicle=false;
+    execute({{"action","recall"}},1); assert(mode=="follow" && warps==1 && warpSeat==0 && teleports==0);
+    execute({{"action","teleport"}},1); assert(warps==2 && warpSeat==0);
     mission=true;
-    execute({{"action","recall"}},1); assert(teleports==1);
+    execute({{"action","recall"}},1); assert(warps==3);
     mission=false;
+    companionInVehicle=true;
+    execute({{"action","recall"}},1); assert(warps==3 && teleports==0); // already aboard: no-op
+    companionInVehicle=false;
+    freeSeats=0;
+    execute({{"action","recall"}},1); assert(teleports==1); // full car: ground fallback
+    freeSeats=7; playerInVehicle=false;
+    execute({{"action","recall"}},1); assert(teleports==2); // player on foot: ground teleport
+    mission=true;
+    execute({{"action","recall"}},1); assert(teleports==3);
+    mission=false; playerInVehicle=true;
     // Removal invalidates in-flight replies and pending commands.
     responseCommands.push_back({{"action","follow"}}); unsigned before=epoch;
     bridgeActive=true; removeCompanion(false); assert(bridgeActive);
