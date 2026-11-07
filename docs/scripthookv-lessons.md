@@ -130,6 +130,14 @@ F11 关闭的是游戏人物；任务栏 AI陪玩总开关控制自主发言，�
 - 诊断探针：ASI 启动时对 rice_buddy/superman/vito_mafia/a_f_y_hipster_02 打一行 in_cdimage/valid；另把 AddonPeds 参考 dlc.rpf 原样装为 `dlcpacks:/addonpeds/`（superman/vito_mafia 已写入 ap_m.xml），用于区分「DLC 机制失效」与「自打包 RPF 被拒」。探针清单见备份目录 `ricebuddy-20261106-092411/probe-additions.txt`。
 - 结论待游戏内运行验证；编译/原生/HTTP 自测通过不等于注册成功。
 
+## 2026-11-07：DLC 注册失败根因确认——newmods dlcpacks 设备不能注册新 DLC
+
+- 现象：`newmods/dlcpacks/<pack>/dlc.rpf` + `dlclist.xml` 条目下，RageOpenV.log 显示 dlc.rpf 被打开、读完 TOC 后关闭，但从不出现 `dlc<pack>:` 内容设备访问——DLC 永不注册。FIZEEK 麦克包（`dlcpacks:/newmike/`）复现完全相同的失败。
+- 根因：RageOpenV 的 `dlcpacks:/` 自定义设备是 `fiDeviceLocal`（源码 `src/gtav/rage/fiDevice.cpp`），游戏 DLC 管理器对它返回的设备能力（`IsRpf()=false`、`GetPackfileIndex()=0` 等）不接受，setup2/content.xml 阶段直接丢弃。与打包 XML 的 BOM/字段无关——同一 dlc.rpf 换到真实路径立刻注册成功。
+- 解法：把 `dlc.rpf` 放进真实目录 `update/x64/dlcpacks/<pack>/dlc.rpf`（与官方包同级的散文件目录，不动任何 RPF），`dlclist.xml` 条目仍走 `newmods/common/data/dlclist.xml` 覆盖即可。日志标志：出现 `Opening archive dlc_<pack>:/...` 内部归档即注册成功。
+- 验证：FIZEEK `newmike` 装到 `update/x64/dlcpacks/newmike/` 后，`dlc_newmike:/x64/models/cdimages/newmike.rpf`（player_zero 468 项）正常挂载。注意 Steam 验证/更新会清掉该目录，重装即可。
+- 推论：此前 ricebuddy/superman/vito_mafia/makima/mike/addonpeds 探针全部 `in_cdimage=false` 都是同一根因，不是自打包 RPF 的问题；以后自制 DLC 一律装 `update/x64/dlcpacks/`。
+
 ## 10. 仓库边界
 
 源码、构建/安装脚本、测试和经验入 game-dev；游戏大脑保持 game-buddy 独立。
