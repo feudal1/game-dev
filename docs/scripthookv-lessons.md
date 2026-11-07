@@ -198,3 +198,17 @@ SDK、官方运行包、第三方头文件下载缓存放 ignored vendor，编�
   - 安装到真实目录 `update/x64/dlcpacks/<pack>/dlc.rpf`（不能放 `newmods/dlcpacks/`），`newmods/common/data/dlclist.xml` 追加 `<Item>dlcpacks:/<pack>/</Item>`。
 - **验收**：游戏内故事模式 Michael 整体变为 Karen 模型，2026-11-07 用户确认成功——本项目首个经 DLC 覆盖生效的主角模型替换。日志标志与 FIZEEK 相同：`Opening archive dlc_karen:/x64/models/cdimages/karen.rpf`。
 - 注意：dlclist 里注册了但 `update/x64/dlcpacks/` 下不存在的包名（如改名后的 `newmike`）可能参与启动崩溃，测试前保持注册项与目录一一对应；pymateria 残次包 `karen/dlc.rpf.pymateria-bak` 已确认无效，勿复用。
+
+## 2026-11-07：AI 同伴首次成功换模（Ambient Female Ped → a_f_y_hipster_02）
+
+- 目标：把 GameBuddyStory 同伴默认女 ped 换成现成 mod 外观。选用 LeetSombrero 的 **Ambient Female Ped [Enhanced/Legacy]**（gta5-mods，drop-in replacement 设计：改文件名即可替换任意 ambient ped，自带完整面部/手部骨骼、3 级 LOD、血液贴图）。下载走镜像 gta5mod.net（gta5-mods.com 下载要 JS/Paloma 会话，Invoke-WebRequest 拿不到直链）。
+- **GameBuddyStory.ini 的 UTF-8 BOM 坑（重要）**：`loadCompanionModel` 用 `GetPrivateProfileStringA` 读 `[Companion] Model`。文件带 BOM 时首行节名变成 `\xEF\xBB\xBF[Companion]`，节匹配失败 → 静默回退默认 `a_f_y_hipster_02`。之前所有自定义 model（rice_buddy/makima/mike）很可能都因此没生效过。修复：用 .NET `UTF8Encoding($false)` 或 Python `utf-8`（无 BOM）写 ini。日志标志：`Configured companion model:` 必须显示目标名而非 hipster。
+- **mod 文件名不是真实 ped**：包内文件叫 `a_f_y_socialite_01`，但该名字在本版 componentpeds_a_f_y.rpf 里不存在（真实可选：beach/hipster/vinewood 等 41 个 a_f_y_*）。直接用原名 → `REQUEST_MODEL`+`HAS_MODEL_LOADED` 超时 → `Companion model unavailable ... in_cdimage=false valid=false; falling back`。**必须把 .ydd/.yft/.ytd 改名成真实存在且可生成的 ped**（本次用同伴默认 `a_f_y_hipster_02`，已验证 in_cdimage=true valid=true）。
+- **.ymt 仍不能进普通 cdimage 覆盖档**：和米浴同一个坑——ped 元数据放进 cdimage overlay 会让 ped 解析器崩（启动闪退）。去掉 .ymt、保留基础 ped 原版 .ymt 后游戏正常。drop-in mod 的 .ydd 组件结构兼容任意 ambient ped，故沿用目标 ped 自带 .ymt 即可。
+- **最终配方**（复用 karen 克隆的 EXTRACONTENT_LEVEL_PACK cdimage 覆盖结构）：
+  - 内层 `<pack>.rpf`：根目录放改名后的 `a_f_y_hipster_02.ydd/.yft/.ytd`（**不含 .ymt**）。
+  - 外层 `dlc.rpf`：`setup2.xml`(EXTRACONTENT_LEVEL_PACK, GROUP_EARLY_ON+GROUP_UPDATE_STREAMING, order 530) + `content.xml`(`RPF_FILE` overlay 挂 `dlc_<pack>:/%PLATFORM%/models/cdimages/<pack>.rpf`) + 内层 rpf。
+  - gtautil `fixarchive --recursive` 加密（内外两层都加密）→ `align_ng_key` 对齐外层 NG 密钥 → 装 `update/x64/dlcpacks/<pack>/dlc.rpf` + dlclist 注册。
+  - 构建脚本存档：`E:\edge下载\ricebuddy_repack\build_socialite.py`（pymateria 只用于建 plaintext RPF，最终加密靠 gtautil）。
+- **验收**：2026-11-07 用户确认 F10 生成的同伴外观已换成 Ambient Female Ped 模型——AI 同伴首次成功整模替换。游戏能进、同伴正常生成跟随。
+- 遗留：mod 的 props（`a_f_y_socialite_01_p.ydd/.ytd`，眼镜等配件）未装；如需配件再单独处理。socialite 这个包名只是容器名，实际覆盖的是 hipster_02。
