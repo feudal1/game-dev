@@ -36,6 +36,9 @@ static void loadCompanionModel(const char* iniPath) {
 }
 static std::string mode = "follow";
 static Vector3 destination{};
+static Vector3 driveDest{};
+static Vehicle driveVehicle = 0;
+static ULONGLONG driveUntil = 0, driveEnterAt = 0, driveTaskAt = 0, driveLeaveAt = 0;
 static bool enabled = true;
 static bool cutscenePaused = false;
 static ULONGLONG climbUntil = 0;
@@ -220,6 +223,65 @@ static Vehicle vehicleFor(Ped player) {
     }
     return found;
 }
+static bool driveClassOk(int cls) {
+    switch (cls) {
+        case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7:
+        case 9: case 10: case 11: case 12: return true;
+        default: return false;
+    }
+}
+// Nearest car within 45m of the player that the companion can actually take:
+// free driver seat, drivable class, never the vehicle the player is riding in.
+static Vehicle drivableVehicleFor(Ped player) {
+    auto p=ENTITY::GET_ENTITY_COORDS(player,true);
+    auto playerVeh=PED::GET_VEHICLE_PED_IS_IN(player,false);
+    Vehicle vehicles[128]; int count=worldGetAllVehicles(vehicles,128);
+    Vehicle best=0; float bestD=45;
+    for (int i=0;i<count;++i) {
+        Vehicle v=vehicles[i];
+        if (!v || v==playerVeh || !ENTITY::DOES_ENTITY_EXIST(v) || ENTITY::IS_ENTITY_DEAD(v)) continue;
+        if (!driveClassOk(VEHICLE::GET_VEHICLE_CLASS(v)) || !VEHICLE::IS_VEHICLE_SEAT_FREE(v,-1)) continue;
+        float d=distance(p,ENTITY::GET_ENTITY_COORDS(v,true));
+        if (d<bestD) { bestD=d; best=v; }
+    }
+    return best;
+}
+// Companion is driving: pull the handbrake; bail also gets them out on foot.
+static void haltDriving(bool bail) {
+    if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion)) return;
+    auto v=PED::GET_VEHICLE_PED_IS_IN(companion,false);
+    if (!v || VEHICLE::GET_PED_IN_VEHICLE_SEAT(v,-1)!=companion) return;
+    VEHICLE::SET_VEHICLE_HANDBRAKE(v,true);
+    if (bail) AI::TASK_LEAVE_VEHICLE(companion,v,0);
+}
+static void driveStep(Ped player, Vector3 q) {
+    auto dv=PED::GET_VEHICLE_PED_IS_IN(companion,false);
+    ULONGLONG now=GetTickCount64();
+    if (now>=driveUntil) { haltDriving(true); mode="follow"; log("Drive timed out"); return; }
+    if (!dv) {
+        if (driveVehicle && (!ENTITY::DOES_ENTITY_EXIST(driveVehicle) || !VEHICLE::IS_VEHICLE_SEAT_FREE(driveVehicle,-1)))
+            driveVehicle=0;
+        if (!driveVehicle) driveVehicle=drivableVehicleFor(player);
+        if (!driveVehicle) { log("Drive rejected: no car with free driver seat near player"); mode="follow"; return; }
+        if (now>=driveEnterAt) {
+            AI::TASK_ENTER_VEHICLE(companion,driveVehicle,20000,-1,2.0f,1,0);
+            driveEnterAt=now+4000;
+        }
+        return;
+    }
+    driveVehicle=0;
+    if (VEHICLE::GET_PED_IN_VEHICLE_SEAT(dv,-1)!=companion) {
+        if (now>=driveLeaveAt) { AI::TASK_LEAVE_VEHICLE(companion,dv,0); driveLeaveAt=now+3000; }
+        return;
+    }
+    if (distance(q,driveDest)<12) { haltDriving(true); mode="follow"; log("Drive arrived"); return; }
+    if (now>=driveTaskAt) {
+        VEHICLE::SET_VEHICLE_HANDBRAKE(dv,false);
+        AI::TASK_VEHICLE_DRIVE_TO_COORD(companion,dv,driveDest.x,driveDest.y,driveDest.z,15.0f,0,
+            ENTITY::GET_ENTITY_MODEL(dv),786603,8.0f,0.0f);
+        driveTaskAt=now+3000;
+    }
+}
 static void recallCompanion(Ped player) {
     if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion) || ENTITY::IS_ENTITY_DEAD(companion)) {
         removeCompanion();
@@ -293,14 +355,23 @@ static void execute(const json& c, Ped player) {
         ENTITY::SET_ENTITY_HEALTH(player,target);
         log("Healed player "+std::to_string(cur)+"->"+std::to_string(target));
     }
-    else if (action=="follow") { if (mode=="shoot") AI::CLEAR_PED_TASKS(companion); mode="follow"; }
-    else if (action=="stop") { mode="stop"; AI::CLEAR_PED_TASKS(companion); AI::TASK_STAND_STILL(companion,-1); }
-    else if (action=="wander") { mode="wander"; AI::TASK_WANDER_STANDARD(companion,10,10); }
+    else if (action=="follow") { if (mode=="shoot") AI::CLEAR_PED_TASKS(companion); if (mode=="drive") haltDriving(true); mode="follow"; }
+    else if (action=="stop") { if (mode=="drive") haltDriving(false); mode="stop"; AI::CLEAR_PED_TASKS(companion); AI::TASK_STAND_STILL(companion,-1); }
+    else if (action=="wander") { if (mode=="drive") haltDriving(true); mode="wander"; AI::TASK_WANDER_STANDARD(companion,10,10); }
     else if (action=="goto" && c.contains("x") && c.contains("y") && c.contains("z")) {
         destination.x=c.at("x").get<float>(); destination.y=c.at("y").get<float>(); destination.z=c.at("z").get<float>();
         if (!std::isfinite(destination.x)||!std::isfinite(destination.y)||!std::isfinite(destination.z)) return;
+        if (mode=="drive") haltDriving(true);
         mode="goto";
         AI::TASK_GO_STRAIGHT_TO_COORD(companion,destination.x,destination.y,destination.z,2,-1,0,0.5f);
+    } else if (action=="drive" && c.contains("x") && c.contains("y") && c.contains("z")) {
+        driveDest.x=c.at("x").get<float>(); driveDest.y=c.at("y").get<float>(); driveDest.z=c.at("z").get<float>();
+        if (!std::isfinite(driveDest.x)||!std::isfinite(driveDest.y)||!std::isfinite(driveDest.z)) return;
+        mode="drive";
+        driveUntil=GetTickCount64()+300000;
+        driveEnterAt=driveTaskAt=driveLeaveAt=0;
+        driveVehicle=0;
+        log("Drive requested");
     } else if (action=="enter_vehicle") {
         auto v=vehicleFor(player);
         if (!v) return;
@@ -351,6 +422,7 @@ static json snapshot(Ped player) {
             {"weapon_help","give_weapon: 徒步时给同伴发放白名单枪械并立即手持；参数 weapon=武器名（WEAPON_PISTOL/COMBATPISTOL/REVOLVER/APPISTOL/SMG/ASSAULTSMG/MICROSMG/PUMPSHOTGUN/ASSAULTSHOTGUN/ASSAULTRIFLE/CARBINERIFLE/SPECIALCARBINE/BULLPUPRIFLE/COMPACTRIFLE/SNIPERRIFLE/HEAVYSNIPER/MARKSMANRIFLE/RPG/GRENADELAUNCHER/MINIGUN/RAILGUN/HOMINGLAUNCHER/STUNGUN 等），ammo=弹药量可选默认250；乘车或名单外武器会被拒绝。ped.weapon 为当前持枪名，null 表示未持枪。"},
             {"heal_help","heal: 给玩家回血；不带参数回满生命，amount 可指定回血点数不超过上限；玩家死亡或过场时不可用。"},
             {"recall_help","recall/teleport: 把你瞬移到玩家身边；玩家在车内时直接坐进空副驾驶/后座，车满或玩家徒步时落在玩家旁边地面；任务中也可用；人物缺失时重新生成。"},
+            {"drive_help","drive: 同伴找玩家45米内驾驶位空闲的普通车开车去指定坐标，到达或约5分钟超时后下车；不抢玩家当前乘坐的车，摩托/船/飞机/急救等车型不参与；任务中也可用。"},
             {"zone",ZONE::GET_NAME_OF_ZONE(p.x,p.y,p.z)}, {"mission",bool(GAMEPLAY::GET_MISSION_FLAG())}}}};
     if (v) state["you"]["in_vehicle"]=VEHICLE::GET_DISPLAY_NAME_FROM_VEHICLE_MODEL(ENTITY::GET_ENTITY_MODEL(v));
     Hash street=0,crossing=0; PATHFIND::GET_STREET_NAME_AT_COORD(p.x,p.y,p.z,&street,&crossing);
@@ -445,6 +517,7 @@ static void ScriptMain() {
                 AI::TASK_STAND_STILL(companion,-1);
             } else if (distance(p,q)>3) AI::TASK_FOLLOW_TO_OFFSET_OF_ENTITY(companion,player,1.5f,-1.5f,0,2,-1,2,true);
         } else if (mode=="goto" && distance(q,destination)<2) mode="follow";
+        else if (mode=="drive") driveStep(player,q);
         auto state=snapshot(player); int health=ENTITY::GET_ENTITY_HEALTH(player);
         { std::lock_guard<std::mutex> guard(bridgeMutex);
           latestState=std::move(state); bridgeActive=true;

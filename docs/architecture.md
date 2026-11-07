@@ -8,7 +8,7 @@
 
 响应 `{"say":"...","commands":[{"action":"follow"}]}`。
 支持 follow、goto{x,y,z}、wander、stop、enter_vehicle、exit_vehicle、anim{dict,name,duration}。
-故事模式另支持 recall/teleport（瞬移到玩家身边，玩家在车内时坐进空座位）、shoot、give_weapon、heal、climb，能力以 context 里对应 *_help 字段为准。
+故事模式另支持 recall/teleport（瞬移到玩家身边，玩家在车内时坐进空座位）、drive{x,y,z}（找玩家附近空驾驶位的车开车到坐标）、shoot、give_weapon、heal、climb，能力以 context 里对应 *_help 字段为准。
 事件包含 user_text{text}、damage{who,amount}、ped_down；手动输入由 game-buddy 汇入下一次心跳。
 截图、模型调用、字幕、日语 TTS、动态唤醒调度均由 game-buddy 处理。
 

@@ -174,6 +174,12 @@ SDK、官方运行包、第三方头文件下载缓存放 ignored vendor，编�
 - snapshot context 新增 recall_help 字段，aiped 提示词扩充「瞬移/传送/跟我来/到我身边或车上」等触发说法，并以 recall_help 存在为插件支持依据。
 - build.cmd、tests/run.py 通过（新增上车落座、已在车内不重复、满座回退地面、徒步地面瞬移、任务中放行、teleport 别名回归）；尚未游戏内验收。
 
+## 2026-11-07：同伴开车（drive 动作）
+
+- `drive{x,y,z}`：同伴找玩家 45 米内、驾驶位空闲、普通车型（0-7/9-12，排除摩托/船/飞机/急救/军用/商业）的车，TASK_ENTER_VEHICLE 坐驾驶位 -1，上车后每 3 秒重发 TASK_VEHICLE_DRIVE_TO_COORD（15m/s、drivingMode 786603、stopRange 8m），距目的地 12m 内或约 5 分钟超时即手刹+下车恢复跟随。
+- 选车排除玩家当前乘坐的车；同伴若在别人车里是乘客会先 TASK_LEAVE_VEHICLE 再找车；目标车被锁/消失会重选。follow/goto/wander 下车跟随，stop 只拉手刹不下车（haltDriving 区分 bail）。
+- context 新增 drive_help，aiped 提示词同步。build.cmd、tests/run.py 通过（选车/上驾驶位/防抖/开车任务/到达下车/乘客逃逸/无车拒绝/超时回归）；尚未游戏内验收。
+
 ## 2026-11-04：同伴开火
 
 - shoot 动作在 ScriptMain 线程筛选60米内可见、正在与玩家或同伴交战的最近人物；排除玩家、同伴和死亡实体，无目标拒绝。徒步时给自有同伴手枪并射击3秒，随后恢复跟随；stop停止，follow取消射击并跟随。ped.shooting回传实际开火状态，不代表命中或击杀。

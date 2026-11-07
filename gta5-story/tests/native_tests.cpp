@@ -2,6 +2,7 @@
 #include "../src/main.cpp"
 #include <cassert>
 #include <vector>
+#include <map>
 #include <iostream>
 
 static UINT64 currentHash;
@@ -11,7 +12,12 @@ static int freeSeats = 7, selectedSeat = -99, enterCalls = 0;
 static bool waypointActive = false, waypointExists = true, cutsceneActive = false;
 static int teleports = 0, vehicleSpawns = 0, groundSpawns = 0;
 static int warps = 0, warpSeat = -1;
-static bool companionInVehicle = false;
+static int companionVehicle = 0;   // vehicle id the companion sits in, 0 = on foot
+static int driveTasks = 0, leaveCalls = 0, brakeCalls = 0;
+static int driverPed = 0, vehicleClass = 0;
+static bool driverSeatFree = true;
+static int testVehicles[8] = {0}, testVehicleCount = 0;
+static std::map<UINT64, Vector3> entCoords;
 static bool playerInVehicle = true;
 static int climbs = 0;
 static bool mission = false;
@@ -57,12 +63,19 @@ PUINT64 nativeCall() {
     if (currentHash==0xA33CDCCDA663159E) result[0]=mission;
     if (currentHash==0x991251AFC3981F84) result[0]=cutsceneActive;
     if (currentHash==0x06843DA7060A026B) ++teleports;
-    if (currentHash==0xA3EE4A07279BB9DB) result[0]=companionInVehicle?1:0; // IS_PED_IN_VEHICLE
+    if (currentHash==0xA3EE4A07279BB9DB) result[0]=(companionVehicle && (int)args.at(1)==companionVehicle)?1:0; // IS_PED_IN_VEHICLE
     if (currentHash==0xF75B0D629E1C063D) { ++warps; warpSeat=int(args.at(2)); } // SET_PED_INTO_VEHICLE
+    if (currentHash==0x997ABD671D25CA0B) result[0]=(args.at(0)==9 && companionVehicle)?1:0; // IS_PED_IN_ANY_VEHICLE
+    if (currentHash==0x3FEF770D40960D5A) { Vector3 c{}; auto it=entCoords.find(args.at(0)); if (it!=entCoords.end()) c=it->second; memcpy(result,&c,sizeof(c)); } // GET_ENTITY_COORDS
+    if (currentHash==0x29439776AAA00A62) result[0]=vehicleClass; // GET_VEHICLE_CLASS
+    if (currentHash==0xBB40DD2270B65366) result[0]=((int)args.at(1)==-1) ? driverPed : 0; // GET_PED_IN_VEHICLE_SEAT
+    if (currentHash==0xD3DBCE61A490BE02) ++leaveCalls; // TASK_LEAVE_VEHICLE
+    if (currentHash==0xE2A2AA2F659D77A7) ++driveTasks; // TASK_VEHICLE_DRIVE_TO_COORD
+    if (currentHash==0x684785568EF26A22) ++brakeCalls; // SET_VEHICLE_HANDBRAKE
     if (currentHash==0x89D9FCC2435112F1) { assert(args.at(0)==9 && args.at(1)==1); ++climbs; }
-    if (currentHash==0x9A9112A0FE9A4713) result[0]=playerInVehicle ? 100 : 0; // player's current vehicle
+    if (currentHash==0x9A9112A0FE9A4713) result[0]=(args.at(0)==9 ? companionVehicle : (playerInVehicle ? 100 : 0));
     if (currentHash==0xA7C4F2C6E744A550) result[0]=3; // passenger count
-    if (currentHash==0x22AC59A870E6A669) result[0]=(freeSeats & (1 << int(args.at(1)))) ? 1:0;
+    if (currentHash==0x22AC59A870E6A669) result[0]=((int)args.at(1)==-1 ? (driverSeatFree?1:0) : ((freeSeats & (1 << int(args.at(1)))) ? 1:0));
     if (currentHash==0xC20E50AA46D09CA8) { selectedSeat=int(args.at(3)); ++enterCalls; }
     if (currentHash==0x7239B21A38F536BA) result[0]=1;
     if (currentHash==0x9614299DCB53E54B) *reinterpret_cast<int*>(args.at(0))=0;
@@ -82,7 +95,7 @@ void scriptRegister(HMODULE,void(*)()) {}
 void scriptUnregister(HMODULE) {}
 void keyboardHandlerRegister(KeyboardHandler) {}
 void keyboardHandlerUnregister(KeyboardHandler) {}
-int worldGetAllVehicles(int*,int) { return 0; }
+int worldGetAllVehicles(int* out,int cap) { int n=testVehicleCount<cap?testVehicleCount:cap; for(int i=0;i<n;++i) out[i]=testVehicles[i]; return n; }
 int worldGetAllPeds(int* peds,int) { peds[0]=1; peds[1]=9; peds[2]=20; return 3; }
 
 int main(int argc,char** argv) {
@@ -175,15 +188,15 @@ int main(int argc,char** argv) {
     execute({{"action","stop"}},1); assert(mode=="stop");
     execute({{"action","wander"}},1); assert(mode=="wander");
     // recall warps into a free passenger seat; teleport alias works; missions no longer block.
-    freeSeats=7; companionInVehicle=false;
+    freeSeats=7; companionVehicle=0;
     execute({{"action","recall"}},1); assert(mode=="follow" && warps==1 && warpSeat==0 && teleports==0);
     execute({{"action","teleport"}},1); assert(warps==2 && warpSeat==0);
     mission=true;
     execute({{"action","recall"}},1); assert(warps==3);
     mission=false;
-    companionInVehicle=true;
+    companionVehicle=100;
     execute({{"action","recall"}},1); assert(warps==3 && teleports==0); // already aboard: no-op
-    companionInVehicle=false;
+    companionVehicle=0;
     freeSeats=0;
     execute({{"action","recall"}},1); assert(teleports==1); // full car: ground fallback
     freeSeats=7; playerInVehicle=false;
@@ -191,6 +204,42 @@ int main(int argc,char** argv) {
     mission=true;
     execute({{"action","recall"}},1); assert(teleports==3);
     mission=false; playerInVehicle=true;
+    // drive: companion takes a nearby car's free driver seat, drives to coords, exits on arrival.
+    auto vec=[](float x,float y,float z){ Vector3 v{}; v.x=x; v.y=y; v.z=z; return v; };
+    entCoords[1]=vec(0,0,0); entCoords[200]=vec(10,0,0);
+    testVehicles[0]=200; testVehicleCount=1; driverSeatFree=true; vehicleClass=0; driverPed=0;
+    execute({{"action","drive"},{"x",500.0},{"y",0.0},{"z",0.0}},1);
+    assert(mode=="drive" && driveUntil>GetTickCount64());
+    int enterBefore=enterCalls;
+    driveStep(1,vec(0,0,0)); // on foot: picks car 200, takes driver seat -1
+    assert(enterCalls==enterBefore+1 && selectedSeat==-1 && mode=="drive");
+    driveStep(1,vec(0,0,0)); // inside enter cooldown: no spam
+    assert(enterCalls==enterBefore+1);
+    companionVehicle=200; driverPed=9; // now behind the wheel of car 200
+    driveStep(1,vec(100,0,0));
+    assert(driveTasks==1 && brakeCalls>=1 && mode=="drive");
+    driveStep(1,vec(495,0,0)); // within 12m of destination: handbrake + exit + follow
+    assert(mode=="follow" && leaveCalls==1);
+    // passenger (not driver) bails out instead of driving
+    companionVehicle=200; driverPed=42; mode="drive"; driveUntil=GetTickCount64()+300000; driveDest=vec(500,0,0);
+    driveStep(1,vec(100,0,0));
+    assert(leaveCalls==2 && mode=="drive");
+    companionVehicle=0;
+    // no drivable car nearby -> reject back to follow
+    testVehicleCount=0;
+    driveStep(1,vec(0,0,0));
+    assert(mode=="follow");
+    // occupied driver seat also rejects
+    testVehicleCount=1; driverSeatFree=false;
+    execute({{"action","drive"},{"x",500.0},{"y",0.0},{"z",0.0}},1);
+    driveStep(1,vec(0,0,0));
+    assert(mode=="follow");
+    // timeout gives up driving
+    driverSeatFree=true;
+    execute({{"action","drive"},{"x",500.0},{"y",0.0},{"z",0.0}},1);
+    driveUntil=0; driveStep(1,vec(0,0,0));
+    assert(mode=="follow");
+    testVehicleCount=0; entCoords.clear(); mode="follow"; driveVehicle=0; companionVehicle=0; driverPed=0;
     // Removal invalidates in-flight replies and pending commands.
     responseCommands.push_back({{"action","follow"}}); unsigned before=epoch;
     bridgeActive=true; removeCompanion(false); assert(bridgeActive);
