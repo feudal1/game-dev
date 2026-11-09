@@ -32,6 +32,92 @@ local function nearestVehicle(coords, radius)
     return best
 end
 
+-- 与 gta5-story 插件同一份白名单；WEAPON_* 名不区分大小写，裸名自动补前缀。
+local WEAPON_WHITELIST = {
+    WEAPON_PISTOL = true, WEAPON_COMBATPISTOL = true, WEAPON_APPISTOL = true,
+    WEAPON_STUNGUN = true, WEAPON_FLAREGUN = true, WEAPON_GADGETPISTOL = true,
+    WEAPON_MARKSMANPISTOL = true, WEAPON_REVOLVER = true, WEAPON_DOUBLEACTION = true,
+    WEAPON_CERAMICPISTOL = true, WEAPON_NAVYREVOLVER = true, WEAPON_GOLDENREVOLVER = true,
+    WEAPON_MICROSMG = true, WEAPON_SMG = true, WEAPON_ASSAULTSMG = true,
+    WEAPON_COMBATPDW = true, WEAPON_MACHINEPISTOL = true, WEAPON_MINISMG = true,
+    WEAPON_GUSENBERG = true,
+    WEAPON_PUMPSHOTGUN = true, WEAPON_SAWNOFFSHOTGUN = true, WEAPON_ASSAULTSHOTGUN = true,
+    WEAPON_BULLPUPSHOTGUN = true, WEAPON_HEAVYSHOTGUN = true, WEAPON_DBSHOTGUN = true,
+    WEAPON_AUTOSHOTGUN = true, WEAPON_COMBATSHOTGUN = true,
+    WEAPON_ASSAULTRIFLE = true, WEAPON_CARBINERIFLE = true, WEAPON_ADVANCEDRIFLE = true,
+    WEAPON_SPECIALCARBINE = true, WEAPON_BULLPUPRIFLE = true, WEAPON_COMPACTRIFLE = true,
+    WEAPON_MACHINEGUN = true,
+    WEAPON_SNIPERRIFLE = true, WEAPON_HEAVYSNIPER = true, WEAPON_MARKSMANRIFLE = true,
+    WEAPON_RPG = true, WEAPON_GRENADELAUNCHER = true, WEAPON_MINIGUN = true,
+    WEAPON_RAILGUN = true, WEAPON_HOMINGLAUNCHER = true,
+}
+
+local function normalizeWeaponName(name)
+    local raw = tostring(name or ''):upper()
+    if raw:sub(1, 7) == 'WEAPON_' then return raw end
+    return 'WEAPON_' .. raw
+end
+
+local function giveWeapon(name, ammo)
+    if not (ped and DoesEntityExist(ped)) or IsPedInAnyVehicle(ped, false) then return end
+    local wname = normalizeWeaponName(name)
+    local hash = GetHashKey(wname)
+    if not WEAPON_WHITELIST[wname] or not IsWeaponValid(hash) then
+        chatMsg(('没有这把枪：%s'):format(tostring(name)))
+        return
+    end
+    ammo = math.max(1, math.min(9999, math.floor(tonumber(ammo) or 250)))
+    GiveWeaponToPed(ped, hash, ammo, false, true)
+    SetCurrentPedWeapon(ped, hash, true)
+    pedWeaponName, pedWeaponHash = wname, hash
+end
+
+-- 目标选择与 gta5-story shoot 一致：优先玩家正在瞄准的 ped，其次 60m 内
+-- 与玩家/同伴交战且有视线的最近敌对 ped；玩家 ped 一律排除。
+local function findShootTarget()
+    local p = PlayerPedId()
+    local pc = GetEntityCoords(ped)
+    local best, target = 60.0, nil
+    local function consider(c)
+        if not c or c == 0 or c == ped or c == p then return end
+        if not DoesEntityExist(c) or IsEntityDead(c) or IsPedAPlayer(c) then return end
+        local d = #(GetEntityCoords(c) - pc)
+        if d >= best or not HasEntityClearLosToEntity(ped, c, 17) then return end
+        best, target = d, c
+    end
+    local hit, aimed = GetEntityPlayerIsFreeAimingAt(PlayerId())
+    if hit and aimed and aimed ~= 0 and IsEntityAPed(aimed) then
+        consider(aimed)
+    end
+    if not target then
+        local ok, peds = pcall(GetGamePool, 'CPed')
+        if ok and peds then
+            for _, c in ipairs(peds) do
+                if IsPedInCombat(c, p) or IsPedInCombat(c, ped) then
+                    consider(c)
+                end
+            end
+        end
+    end
+    return target
+end
+
+local function pedShoot()
+    if not (ped and DoesEntityExist(ped)) or IsPedInAnyVehicle(ped, false) then return end
+    local target = findShootTarget()
+    if not target then
+        chatMsg('附近没有可打的目标')
+        return
+    end
+    -- 空手才补一把手枪；已有武器（含 give_weapon 发的）保持不动。
+    if GetSelectedPedWeapon(ped) == GetHashKey('WEAPON_UNARMED') then
+        GiveWeaponToPed(ped, GetHashKey('WEAPON_PISTOL'), 60, false, true)
+    end
+    TaskShootAtEntity(ped, target, 3000, GetHashKey('FIRING_PATTERN_BURST_FIRE_PISTOL'))
+    shootUntil = GetGameTimer() + 3000
+    mode = 'shoot'
+end
+
 -- 大脑下发的指令 → 游戏动作
 function handleCommands(commands)
     if type(commands) ~= 'table' then return end
@@ -39,6 +125,7 @@ function handleCommands(commands)
     for _, cmd in ipairs(commands) do
         local action = cmd and cmd.action
         if action == 'follow' then
+            if mode == 'shoot' then ClearPedTasks(ped) end
             mode = 'follow'
         elseif action == 'goto' and cmd.x and cmd.y and cmd.z then
             mode = 'goto'
@@ -84,6 +171,10 @@ function handleCommands(commands)
             mode = 'follow'
         elseif action == 'anim' and cmd.dict and cmd.name then
             playAnim(cmd.dict, cmd.name, cmd.duration)
+        elseif action == 'give_weapon' and cmd.weapon then
+            giveWeapon(cmd.weapon, cmd.ammo)
+        elseif action == 'shoot' then
+            pedShoot()
         elseif action == 'say' and cmd.text then
             say(cmd.text)
         end

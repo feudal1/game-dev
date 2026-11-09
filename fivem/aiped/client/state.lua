@@ -62,9 +62,16 @@ function BuildState()
         if IsPedInAnyVehicle(ped, false) then
             st.ped.in_vehicle = true
         end
+        if pedWeaponHash and HasPedGotWeapon(ped, pedWeaponHash, false) then
+            st.ped.weapon = pedWeaponName
+        end
+        st.ped.shooting = IsPedShooting(ped)
     end
 
     st.context = {
+        source = 'fivem',
+        weapon_help = 'give_weapon: 徒步时给同伴发放白名单枪械并立即手持；参数 weapon=武器名（WEAPON_PISTOL/COMBATPISTOL/REVOLVER/APPISTOL/SMG/ASSAULTSMG/MICROSMG/PUMPSHOTGUN/ASSAULTSHOTGUN/ASSAULTRIFLE/CARBINERIFLE/SPECIALCARBINE/BULLPUPRIFLE/COMPACTRIFLE/SNIPERRIFLE/HEAVYSNIPER/MARKSMANRIFLE/RPG/GRENADELAUNCHER/MINIGUN/RAILGUN/HOMINGLAUNCHER/STUNGUN 等），ammo=弹药量可选默认250；乘车或名单外武器会被拒绝。ped.weapon 为当前持枪名，null 表示未持枪。',
+        shoot_help = 'shoot: 徒步时优先射击玩家正在瞄准的目标，否则向60米内可见且正与玩家或你战斗的最近敌对 ped 开火3秒；没有目标则拒绝，不接受任意人物目标，不射玩家。ped.shooting表示实际开火状态，指令不代表命中。stop停止，follow恢复跟随。',
         street = streetName(pc.x, pc.y, pc.z),
         zone = zoneName(pc.x, pc.y, pc.z),
         time = string.format('%02d:%02d', GetClockHours(), GetClockMinutes()),
