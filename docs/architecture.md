@@ -8,8 +8,8 @@
 
 响应 `{"say":"...","commands":[{"action":"follow"}]}`。
 支持 follow、goto{x,y,z}、wander、stop、enter_vehicle、exit_vehicle、anim{dict,name,duration}。
-FiveM 另支持 give_weapon（白名单枪械并立即手持）、shoot（优先打玩家瞄准目标，否则 60m 内交战敌对 ped，开火 3 秒，不射玩家）。
-故事模式另支持 recall/teleport（瞬移到玩家身边，玩家在车内时坐进空座位）、drive{x,y,z}（找玩家附近空驾驶位的车开车到坐标）、shoot、give_weapon、heal、climb。
+FiveM 另支持 give_weapon（白名单枪械并立即手持）、shoot（优先打玩家瞄准目标，否则 60m 内交战敌对 ped，开火 3 秒，不射玩家）、shoot_ped（不限交战状态打 60m 内最近行人，玩家瞄准目标优先，不打玩家/动物/尸体，可能触发通缉）。
+故事模式另支持 recall/teleport（瞬移到玩家身边，玩家在车内时坐进空座位）、drive{x,y,z}（找玩家附近空驾驶位的车开车到坐标）、shoot、shoot_ped、give_weapon、heal、climb。
 各端武器/射击等扩展能力以 context 里对应 *_help 字段为准，字段缺失时 AI 不得声称可用。
 事件包含 user_text{text}、damage{who,amount}、ped_down；手动输入由 game-buddy 汇入下一次心跳。
 截图、模型调用、字幕、日语 TTS、动态唤醒调度均由 game-buddy 处理。

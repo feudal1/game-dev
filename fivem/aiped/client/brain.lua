@@ -72,15 +72,26 @@ local function giveWeapon(name, ammo)
     pedWeaponName, pedWeaponHash = wname, hash
 end
 
--- 目标选择与 gta5-story shoot 一致：优先玩家正在瞄准的 ped，其次 60m 内
--- 与玩家/同伴交战且有视线的最近敌对 ped；玩家 ped 一律排除。
-local function findShootTarget()
+local function fireAt(target)
+    -- 空手才补一把手枪；已有武器（含 give_weapon 发的）保持不动。
+    if GetSelectedPedWeapon(ped) == GetHashKey('WEAPON_UNARMED') then
+        GiveWeaponToPed(ped, GetHashKey('WEAPON_PISTOL'), 60, false, true)
+    end
+    TaskShootAtEntity(ped, target, 3000, GetHashKey('FIRING_PATTERN_BURST_FIRE_PISTOL'))
+    shootUntil = GetGameTimer() + 3000
+    mode = 'shoot'
+end
+
+-- anyPed=false 只打与玩家/同伴交战的敌人（shoot）；true 连路人也打（shoot_ped），
+-- 玩家 ped、动物和尸体一律排除，玩家瞄准的目标优先。
+local function findShootTarget(anyPed)
     local p = PlayerPedId()
     local pc = GetEntityCoords(ped)
     local best, target = 60.0, nil
     local function consider(c)
         if not c or c == 0 or c == ped or c == p then return end
         if not DoesEntityExist(c) or IsEntityDead(c) or IsPedAPlayer(c) then return end
+        if anyPed and not IsPedHuman(c) then return end
         local d = #(GetEntityCoords(c) - pc)
         if d >= best or not HasEntityClearLosToEntity(ped, c, 17) then return end
         best, target = d, c
@@ -93,7 +104,7 @@ local function findShootTarget()
         local ok, peds = pcall(GetGamePool, 'CPed')
         if ok and peds then
             for _, c in ipairs(peds) do
-                if IsPedInCombat(c, p) or IsPedInCombat(c, ped) then
+                if anyPed or IsPedInCombat(c, p) or IsPedInCombat(c, ped) then
                     consider(c)
                 end
             end
@@ -102,20 +113,14 @@ local function findShootTarget()
     return target
 end
 
-local function pedShoot()
+local function pedShoot(anyPed)
     if not (ped and DoesEntityExist(ped)) or IsPedInAnyVehicle(ped, false) then return end
-    local target = findShootTarget()
+    local target = findShootTarget(anyPed)
     if not target then
-        chatMsg('附近没有可打的目标')
+        chatMsg(anyPed and '附近没有可打的行人' or '附近没有可打的目标')
         return
     end
-    -- 空手才补一把手枪；已有武器（含 give_weapon 发的）保持不动。
-    if GetSelectedPedWeapon(ped) == GetHashKey('WEAPON_UNARMED') then
-        GiveWeaponToPed(ped, GetHashKey('WEAPON_PISTOL'), 60, false, true)
-    end
-    TaskShootAtEntity(ped, target, 3000, GetHashKey('FIRING_PATTERN_BURST_FIRE_PISTOL'))
-    shootUntil = GetGameTimer() + 3000
-    mode = 'shoot'
+    fireAt(target)
 end
 
 -- 大脑下发的指令 → 游戏动作
@@ -174,7 +179,9 @@ function handleCommands(commands)
         elseif action == 'give_weapon' and cmd.weapon then
             giveWeapon(cmd.weapon, cmd.ammo)
         elseif action == 'shoot' then
-            pedShoot()
+            pedShoot(false)
+        elseif action == 'shoot_ped' then
+            pedShoot(true)
         elseif action == 'say' and cmd.text then
             say(cmd.text)
         end

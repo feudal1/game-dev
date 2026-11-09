@@ -305,6 +305,14 @@ static void recallCompanion(Ped player) {
     ENTITY::SET_ENTITY_COORDS(companion,nearby.x,nearby.y,nearby.z,false,false,false,true);
     log("Companion recalled");
 }
+// Arm when needed and fire 3s at target; shared by shoot (combatants) and shoot_ped (anyone).
+static void fireAt(Ped target) {
+    // Keep a weapon the AI asked for; only arm a pistol when completely unarmed.
+    if (WEAPON::GET_SELECTED_PED_WEAPON(companion)==GAMEPLAY::GET_HASH_KEY(str("WEAPON_UNARMED")))
+        WEAPON::GIVE_WEAPON_TO_PED(companion,GAMEPLAY::GET_HASH_KEY(str("WEAPON_PISTOL")),60,false,true);
+    AI::TASK_SHOOT_AT_ENTITY(companion,target,3000,GAMEPLAY::GET_HASH_KEY(str("FIRING_PATTERN_BURST_FIRE_PISTOL")));
+    shootUntil=GetTickCount64()+3000; mode="shoot";
+}
 static void execute(const json& c, Ped player) {
     if (!c.is_object()) return;
     std::string action = c.value("action", "");
@@ -328,12 +336,35 @@ static void execute(const json& c, Ped player) {
             if (d<best && ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY(companion,candidate,17)) { best=d; target=candidate; }
         }
         if (!target) { log("Shoot rejected: no visible attacker within 60m"); return; }
-        // Keep a weapon the AI asked for; only arm a pistol when completely unarmed.
-        if (WEAPON::GET_SELECTED_PED_WEAPON(companion)==GAMEPLAY::GET_HASH_KEY(str("WEAPON_UNARMED")))
-            WEAPON::GIVE_WEAPON_TO_PED(companion,GAMEPLAY::GET_HASH_KEY(str("WEAPON_PISTOL")),60,false,true);
-        AI::TASK_SHOOT_AT_ENTITY(companion,target,3000,GAMEPLAY::GET_HASH_KEY(str("FIRING_PATTERN_BURST_FIRE_PISTOL")));
-        shootUntil=GetTickCount64()+3000; mode="shoot";
+        fireAt(target);
         log("Shooting at visible attacker");
+    }
+    else if (action=="shoot_ped") {
+        // Any visible human ped, combat state irrelevant: the player can send
+        // the companion after a specific civilian by aiming at them first.
+        if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion) || PED::IS_PED_IN_ANY_VEHICLE(companion,false)) return;
+        Ped target=0; float best=60;
+        auto origin=ENTITY::GET_ENTITY_COORDS(companion,true);
+        Entity aimed=0;
+        if (PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT(PLAYER::PLAYER_ID(),&aimed) && aimed
+            && aimed!=player && aimed!=companion && ENTITY::IS_ENTITY_A_PED(aimed)
+            && PED::IS_PED_HUMAN(aimed) && !ENTITY::IS_ENTITY_DEAD(aimed)) {
+            float d=distance(origin,ENTITY::GET_ENTITY_COORDS(aimed,true));
+            if (d<best && ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY(companion,aimed,17)) { best=d; target=aimed; }
+        }
+        if (!target) {
+            Ped peds[128]; int count=worldGetAllPeds(peds,128);
+            for (int i=0;i<count;++i) {
+                Ped candidate=peds[i];
+                if (!candidate || candidate==player || candidate==companion || ENTITY::IS_ENTITY_DEAD(candidate)) continue;
+                if (!PED::IS_PED_HUMAN(candidate)) continue;
+                float d=distance(origin,ENTITY::GET_ENTITY_COORDS(candidate,true));
+                if (d<best && ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY(companion,candidate,17)) { best=d; target=candidate; }
+            }
+        }
+        if (!target) { log("Shoot_ped rejected: no visible ped within 60m"); return; }
+        fireAt(target);
+        log("Shooting at ped");
     }
     else if (action=="give_weapon") {
         if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion) || PED::IS_PED_IN_ANY_VEHICLE(companion,false)) return;
@@ -418,6 +449,7 @@ static json snapshot(Ped player) {
         {"context",{{"source","gta5-story"},{"game","GTA5 Legacy story mode"},
             {"cutscene",bool(CUTSCENE::IS_CUTSCENE_ACTIVE())},
             {"shoot_help","shoot: 徒步时向60米内可见且正与玩家/同伴战斗的最近敌人开火3秒；没有目标则拒绝，不接受任意人物目标。ped.shooting表示实际开火状态，指令不代表命中。stop停止，follow恢复跟随。"},
+            {"shoot_ped_help","shoot_ped: 徒步时向60米内视线可见的最近行人开火3秒，不限交战状态；玩家用枪瞄准某个行人时优先打他。不会打玩家、动物和尸体，但可能误伤任务 NPC、惊动路人触发通缉。无目标则拒绝。空手自动补手枪。stop停止，follow恢复跟随。"},
             {"climb_help","支持动：[{\"action\":\"climb\"}]，在人物靠近可攀爬矮墙/栏杆时尝试翻越；不是穿墙，不能翻任意高墙，动作是否成功以之后状态为准。"},
             {"weapon_help","give_weapon: 徒步时给同伴发放白名单枪械并立即手持；参数 weapon=武器名（WEAPON_PISTOL/COMBATPISTOL/REVOLVER/APPISTOL/SMG/ASSAULTSMG/MICROSMG/PUMPSHOTGUN/ASSAULTSHOTGUN/ASSAULTRIFLE/CARBINERIFLE/SPECIALCARBINE/BULLPUPRIFLE/COMPACTRIFLE/SNIPERRIFLE/HEAVYSNIPER/MARKSMANRIFLE/RPG/GRENADELAUNCHER/MINIGUN/RAILGUN/HOMINGLAUNCHER/STUNGUN 等），ammo=弹药量可选默认250；乘车或名单外武器会被拒绝。ped.weapon 为当前持枪名，null 表示未持枪。"},
             {"heal_help","heal: 给玩家回血；不带参数回满生命，amount 可指定回血点数不超过上限；玩家死亡或过场时不可用。"},

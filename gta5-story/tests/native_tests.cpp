@@ -23,6 +23,9 @@ static int climbs = 0;
 static bool mission = false;
 static bool attacker = false, visible = true;
 static int shots = 0;
+static Ped lastShotTarget = 0;
+static bool pedHuman = true, aimHit = false;
+static Entity aimEntity = 0;
 static bool addonMissing = false;
 static Hash spawnedModel = 0;
 static int weaponGiven = 0, weaponEquipped = 0, healthSets = 0;
@@ -43,7 +46,10 @@ PUINT64 nativeCall() {
     std::fill(std::begin(result),std::end(result),0);
     if (currentHash==0x4859F1FC66A6278E) result[0]=attacker;
     if (currentHash==0xFCDFF7B72D23A1AC) result[0]=visible;
-    if (currentHash==0x08DA95E8298AE772) { assert(args.at(0)==9 && args.at(1)==20 && args.at(2)==3000); ++shots; }
+    if (currentHash==0x08DA95E8298AE772) { assert(args.at(0)==9 && args.at(2)==3000); lastShotTarget=(Ped)args.at(1); ++shots; }
+    if (currentHash==0xB980061DA992779D) result[0]=pedHuman; // IS_PED_HUMAN
+    if (currentHash==0x2975C866E6713290) { result[0]=aimHit?1:0; if (aimHit) *reinterpret_cast<Entity*>(args.at(1))=aimEntity; }
+    if (currentHash==0x524AC5ECEA15343E) result[0]=1; // IS_ENTITY_A_PED
     if (currentHash==0x35B9E0803292B641 || currentHash==0xC0296A2EDF545E92) result[0]=1;
     if (currentHash==0x98A4EB5D89A0C952) result[0]=(addonMissing && args.at(0)==joaat("rice_buddy")) ? 0 : 1; // HAS_MODEL_LOADED
     if (currentHash==0xD24D37CC275948CC) result[0]=joaat(reinterpret_cast<char*>(args.at(0))); // GET_HASH_KEY
@@ -162,6 +168,19 @@ int main(int argc,char** argv) {
     execute({{"action","shoot"}},1);
     assert(shots==2 && weaponGiven==givenBefore); // issued weapon is kept, no pistol override
     attacker=false; selectedWeapon=0; companionWeapon.clear(); companionWeaponHash=0; hasWeapon=false;
+    // shoot_ped: any visible human ped, no combat required; player-aimed entity wins.
+    shots=0; lastShotTarget=0; pedHuman=true; aimHit=false;
+    execute({{"action","shoot_ped"}},1);
+    assert(shots==1 && lastShotTarget==20 && mode=="shoot");
+    execute({{"action","stop"}},1);
+    aimHit=true; aimEntity=30;
+    execute({{"action","shoot_ped"}},1);
+    assert(shots==2 && lastShotTarget==30);
+    execute({{"action","stop"}},1);
+    aimHit=false; aimEntity=0; pedHuman=false;
+    int shotsBefore=shots;
+    execute({{"action","shoot_ped"}},1); assert(shots==shotsBefore); // no human ped in range
+    pedHuman=true;
     // heal: full restore by default, amount capped at max, full health rejected.
     pedHealth=200; execute({{"action","heal"}},1); assert(healthSets==0);
     pedHealth=40; execute({{"action","heal"}},1); assert(healthSets==1 && lastHealthSet==200);
