@@ -29,6 +29,23 @@ local function countPool(pool, coords, radius)
     return n
 end
 
+-- 车辆身份：车型名 + 车牌 + 座位（-1=驾驶座，0=副驾，1起后排）；不在车内返回 nil
+local function vehicleInfo(who)
+    local veh = GetVehiclePedIsIn(who, false)
+    if veh == 0 then return nil end
+    local ok, name = pcall(GetLabelText, GetDisplayNameFromVehicleModel(GetEntityModel(veh)))
+    local okp, plate = pcall(GetVehicleNumberPlateText, veh)
+    local seat = nil
+    for s = -1, GetVehicleMaxNumberOfPassengers(veh) - 1 do
+        if GetPedInVehicleSeat(veh, s) == who then seat = s break end
+    end
+    return {
+        name = (ok and name and name ~= 'NULL') and name or '载具',
+        plate = (okp and plate) and plate or '',
+        seat = seat,
+    }
+end
+
 function BuildState()
     local pid = PlayerId()
     local p = PlayerPedId()
@@ -50,6 +67,7 @@ function BuildState()
         st.you.in_vehicle = (ok and model and model ~= 'NULL') and model or '载具'
         st.you.vehicle_speed = math.floor(GetEntitySpeed(veh) * 3.6)
     end
+    st.you.vehicle = vehicleInfo(p)
 
     if ped and DoesEntityExist(ped) then
         local qc = GetEntityCoords(ped)
@@ -67,6 +85,7 @@ function BuildState()
         end
         st.ped.shooting = IsPedShooting(ped)
         st.ped.kills = pedKills
+        st.ped.vehicle = vehicleInfo(ped)
     end
 
     st.context = {
@@ -81,6 +100,11 @@ function BuildState()
         weather = GetPrevWeatherTypeHashName(),
         nearby_peds = countPool('CPed', pc, 30.0),
         nearby_vehicles = countPool('CVehicle', pc, 30.0),
+        same_vehicle = (function()
+            local pv = GetVehiclePedIsIn(p, false)
+            local cv = (ped and DoesEntityExist(ped)) and GetVehiclePedIsIn(ped, false) or 0
+            return pv ~= 0 and pv == cv
+        end)(),
     }
 
     return st

@@ -95,8 +95,8 @@ PUINT64 nativeCall() {
     if (currentHash==0xC20E50AA46D09CA8) { selectedSeat=int(args.at(3)); ++enterCalls; }
     if (currentHash==0x7239B21A38F536BA) result[0]=1;
     if (currentHash==0x9614299DCB53E54B) *reinterpret_cast<int*>(args.at(0))=0;
-    if (currentHash==0xCD90657D4C30E1CA || currentHash==0xD0EF8A959B8A4CB9 || currentHash==0xB215AAC32D25D019)
-        result[0]=reinterpret_cast<UINT64>("TEST"); // zone, street, vehicle label
+    if (currentHash==0xCD90657D4C30E1CA || currentHash==0xD0EF8A959B8A4CB9 || currentHash==0xB215AAC32D25D019 || currentHash==0x7CE1CCB9B293020E)
+        result[0]=reinterpret_cast<UINT64>("TEST"); // zone, street, vehicle label, plate
     if (currentHash==0x1DD1F58F493F1DA5) result[0]=waypointActive;
     if (currentHash==0x1BEDE233E6CD2A1F) { assert(args.at(0)==8); result[0]=42; }
     if (currentHash==0xA6DB27D19ECBB7DA) result[0]=waypointExists;

@@ -562,11 +562,26 @@ static json snapshot(Ped player) {
     json weaponJson=nullptr;
     if (hasCompanion && companionWeaponHash && WEAPON::HAS_PED_GOT_WEAPON(companion,companionWeaponHash,false))
         weaponJson=companionWeapon;
+    // Vehicle identity for both peds: model name, plate, seat (-1=driver).
+    auto vehInfo=[&](Ped who)->json {
+        auto veh=PED::GET_VEHICLE_PED_IS_IN(who,false);
+        if (!veh) return nullptr;
+        Hash model=ENTITY::GET_ENTITY_MODEL(veh);
+        char* plate=VEHICLE::GET_VEHICLE_NUMBER_PLATE_TEXT(veh);
+        int seat=-99;
+        for (int s=-1;s<VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(veh) && seat==-99;++s)
+            if (VEHICLE::GET_PED_IN_VEHICLE_SEAT(veh,s)==who) seat=s;
+        json info={{"name",VEHICLE::GET_DISPLAY_NAME_FROM_VEHICLE_MODEL(model)},{"plate",plate?plate:""}};
+        info["seat"]=seat==-99?json(nullptr):json(seat);
+        return info;
+    };
+    auto cv=hasCompanion?PED::GET_VEHICLE_PED_IS_IN(companion,false):(Vehicle)0;
     json state={{"you",{{"pos",position(p)},{"health",ENTITY::GET_ENTITY_HEALTH(player)/2},
         {"speed",speed},{"speed_history",speedTimeline(now)},{"wanted",PLAYER::GET_PLAYER_WANTED_LEVEL(PLAYER::PLAYER_ID())}}},
         {"ped",{{"pos",position(q)},{"health",hasCompanion?ENTITY::GET_ENTITY_HEALTH(companion)/2:0},
             {"dist",hasCompanion?distance(p,q):-1},{"mode",hasCompanion?mode:"paused"},
             {"in_vehicle",hasCompanion && bool(PED::IS_PED_IN_ANY_VEHICLE(companion,false))},
+            {"vehicle",hasCompanion?vehInfo(companion):json(nullptr)},
             {"weapon",weaponJson},
             {"shooting",hasCompanion && bool(PED::IS_PED_SHOOTING(companion))},
             {"kills",companionKills}}},
@@ -580,8 +595,10 @@ static json snapshot(Ped player) {
             {"heal_help","heal: 给玩家回血；不带参数回满生命，amount 可指定回血点数不超过上限；玩家死亡或过场时不可用。"},
             {"recall_help","recall/teleport: 把你瞬移到玩家身边；玩家在车内时直接坐进空副驾驶/后座，车满或玩家徒步时落在玩家旁边地面；任务中也可用；人物缺失时重新生成。"},
             {"drive_help","drive: 同伴找玩家45米内驾驶位空闲的普通车开车去指定坐标，到达或约5分钟超时后下车；不抢玩家当前乘坐的车，摩托/船/飞机/急救等车型不参与；任务中也可用。"},
-            {"zone",ZONE::GET_NAME_OF_ZONE(p.x,p.y,p.z)}, {"mission",bool(GAMEPLAY::GET_MISSION_FLAG())}}}};
+            {"zone",ZONE::GET_NAME_OF_ZONE(p.x,p.y,p.z)}, {"mission",bool(GAMEPLAY::GET_MISSION_FLAG())},
+            {"same_vehicle",bool(v&&cv&&v==cv)}}}};
     if (v) state["you"]["in_vehicle"]=VEHICLE::GET_DISPLAY_NAME_FROM_VEHICLE_MODEL(ENTITY::GET_ENTITY_MODEL(v));
+    state["you"]["vehicle"]=vehInfo(player);
     Hash street=0,crossing=0; PATHFIND::GET_STREET_NAME_AT_COORD(p.x,p.y,p.z,&street,&crossing);
     state["context"]["street"]=UI::GET_STREET_NAME_FROM_HASH_KEY(street);
     state["context"]["hour"]=TIME::GET_CLOCK_HOURS();
