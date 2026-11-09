@@ -75,6 +75,8 @@ end
 
 local shootTarget = nil
 local shootTaskAt = 0
+local shootRescanAt = 0
+local shootQueue = {} -- 已锁定、排在当前目标后面依次击杀的目标
 local engagedTargets = {}
 
 local function noteEngaged(t)
@@ -130,52 +132,88 @@ local function engageTarget(target)
     end
 end
 
--- anyPed=false 只打与玩家/同伴交战的敌人（shoot）；true 连路人也打（shoot_ped），
--- 玩家 ped、动物和尸体一律排除，玩家瞄准的目标优先。
-local function findShootTarget(anyPed)
+local function targetValid(t)
+    return t and t ~= 0 and DoesEntityExist(t) and not IsEntityDead(t)
+end
+
+local function queuePush(t)
+    for _, v in ipairs(shootQueue) do
+        if v == t then return end
+    end
+    if #shootQueue >= 4 then table.remove(shootQueue, 1) end
+    shootQueue[#shootQueue + 1] = t
+end
+
+-- anyPed=false 只收集与玩家/同伴交战的敌人（shoot）；true 连路人也收（shoot_ped），
+-- 玩家 ped、动物和尸体一律排除。玩家瞄准的目标排最前，其余按距离升序。
+local function collectShootTargets(anyPed, limit)
+    limit = limit or 4
     local p = PlayerPedId()
     local pc = GetEntityCoords(ped)
-    local best, target = 60.0, nil
-    local function consider(c)
+    local list = {}
+    local function consider(c, aimed, needsCombat)
         if not c or c == 0 or c == ped or c == p then return end
         if not DoesEntityExist(c) or IsEntityDead(c) or IsPedAPlayer(c) then return end
         if anyPed and not IsPedHuman(c) then return end
+        if needsCombat and not IsPedInCombat(c, p) and not IsPedInCombat(c, ped) then return end
         local d = #(GetEntityCoords(c) - pc)
-        if d >= best or not HasEntityClearLosToEntity(ped, c, 17) then return end
-        best, target = d, c
+        if d >= 60.0 or not HasEntityClearLosToEntity(ped, c, 17) then return end
+        list[#list + 1] = { ped = c, dist = d, aimed = aimed }
     end
-    local hit, aimed = GetEntityPlayerIsFreeAimingAt(PlayerId())
-    if hit and aimed and aimed ~= 0 and IsEntityAPed(aimed) then
-        consider(aimed)
+    if anyPed then
+        local hit, aimedEnt = GetEntityPlayerIsFreeAimingAt(PlayerId())
+        if hit and aimedEnt and aimedEnt ~= 0 and IsEntityAPed(aimedEnt) then
+            consider(aimedEnt, true, false)
+        end
     end
-    if not target then
-        local ok, peds = pcall(GetGamePool, 'CPed')
-        if ok and peds then
-            for _, c in ipairs(peds) do
-                if anyPed or IsPedInCombat(c, p) or IsPedInCombat(c, ped) then
-                    consider(c)
-                end
+    local ok, peds = pcall(GetGamePool, 'CPed')
+    if ok and peds then
+        for _, c in ipairs(peds) do
+            consider(c, false, not anyPed)
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.aimed ~= b.aimed then return a.aimed end
+        return a.dist < b.dist
+    end)
+    local out = {}
+    for i = 1, math.min(limit, #list) do out[i] = list[i].ped end
+    return out
+end
+
+-- 持续射击模式：锁定的目标一个个击杀，队列由周期重扫补充，
+-- 直到 follow/stop/goto 等指令退出。
+local function shootTick()
+    if not (ped and DoesEntityExist(ped)) then return end
+    local now = GetGameTimer()
+    if shootTarget and not targetValid(shootTarget) then shootTarget = nil end
+    if not shootTarget then
+        while #shootQueue > 0 do
+            local t = table.remove(shootQueue, 1)
+            if targetValid(t) then shootTarget = t; shootTaskAt = 0; break end
+        end
+        if not shootTarget and now >= shootRescanAt then
+            shootRescanAt = now + 3000
+            for _, t in ipairs(collectShootTargets(mode == 'shoot_ped', 4)) do
+                queuePush(t)
+            end
+            while #shootQueue > 0 do
+                local t = table.remove(shootQueue, 1)
+                if targetValid(t) then shootTarget = t; shootTaskAt = 0; break end
             end
         end
     end
-    return target
-end
-
--- 持续射击模式：每 tick 重选目标续火，直到 follow/stop/goto 等指令退出。
-local function shootTick()
-    if not (ped and DoesEntityExist(ped)) then return end
-    local target = findShootTarget(mode == 'shoot_ped')
-    local now = GetGameTimer()
-    if target ~= shootTarget or now >= shootTaskAt then
-        if target then
-            engageTarget(target)
+    if shootTarget then
+        if now >= shootTaskAt then
+            engageTarget(shootTarget)
             shootTaskAt = now + 1500
-        elseif shootTarget and not IsPedInAnyVehicle(ped, false) then
-            -- 目标丢了：清掉残留任务原地待命，不能退回跟随（跟着走就开不了枪）
+        end
+    elseif now >= shootTaskAt then
+        if not IsPedInAnyVehicle(ped, false) then
             ClearPedTasks(ped)
             TaskStandStill(ped, -1)
         end
-        shootTarget = target
+        shootTaskAt = now + 1500
     end
 end
 
@@ -183,21 +221,30 @@ local function pedShoot(anyPed)
     if not (ped and DoesEntityExist(ped)) then return false, 'no ped' end
     mode = anyPed and 'shoot_ped' or 'shoot'
     shootTarget = nil
+    shootQueue = {}
+    shootRescanAt = 0
+    shootTaskAt = 0
     ClearPedTasks(ped) -- 射击模式只管开枪，不跟随
     shootTick()
     if not shootTarget and not IsPedInAnyVehicle(ped, false) then
         TaskStandStill(ped, -1)
     end
-    return true, shootTarget and 'engaging' or 'watching for target'
+    if shootTarget then
+        local n = 1 + #shootQueue
+        return true, n > 1 and ('engaging ' .. n .. ' targets') or 'engaging'
+    end
+    return true, 'watching for target'
 end
 
--- 大脑下发的指令 → 游戏动作；lastActionResult 记录最近一次动作结果供 state.lua 上报
+-- 大脑下发的指令 → 游戏动作；lastActionResult 记录最近一批动作结果（数组）供 state.lua 上报
 function handleCommands(commands)
     if type(commands) ~= 'table' then return end
     local p = PlayerPedId()
+    local results = {}
     for _, cmd in ipairs(commands) do
         local action = cmd and cmd.action
-        if action then lastActionResult = { action = action, ok = true } end
+        local res = action and { action = action, ok = true } or nil
+        if res then results[#results + 1] = res end
         if action == 'follow' then
             if mode == 'shoot' or mode == 'shoot_ped' then ClearPedTasks(ped) end
             mode = 'follow'
@@ -235,9 +282,9 @@ function handleCommands(commands)
                         TaskEnterVehicle(ped, veh, 15000, seat, 2.0, 1, 0)
                     else
                         chatMsg('车里没有空的乘客座位，我先在外面等你。')
-                        if lastActionResult then
-                            lastActionResult.ok = false
-                            lastActionResult.detail = 'no empty passenger seat'
+                        if res then
+                            res.ok = false
+                            res.detail = 'no empty passenger seat'
                         end
                     end
                 end
@@ -251,17 +298,26 @@ function handleCommands(commands)
             playAnim(cmd.dict, cmd.name, cmd.duration)
         elseif action == 'give_weapon' and cmd.weapon then
             local ok, detail = giveWeapon(cmd.weapon, cmd.ammo)
-            if lastActionResult then lastActionResult.ok = ok; lastActionResult.detail = detail end
-        elseif action == 'shoot' then
-            local ok, detail = pedShoot(false)
-            if lastActionResult then lastActionResult.ok = ok; lastActionResult.detail = detail end
-        elseif action == 'shoot_ped' then
-            local ok, detail = pedShoot(true)
-            if lastActionResult then lastActionResult.ok = ok; lastActionResult.detail = detail end
+            if res then res.ok = ok; res.detail = detail end
+        elseif action == 'shoot' or action == 'shoot_ped' then
+            local anyPed = action == 'shoot_ped'
+            local armed = true
+            if cmd.weapon then
+                local okw, dw = giveWeapon(cmd.weapon, cmd.ammo)
+                if not okw then
+                    armed = false
+                    if res then res.ok = false; res.detail = dw end
+                end
+            end
+            if armed then
+                local ok, detail = pedShoot(anyPed)
+                if res then res.ok = ok; res.detail = detail end
+            end
         elseif action == 'say' and cmd.text then
             say(cmd.text)
         end
     end
+    if #results > 0 then lastActionResult = results end
 end
 
 -- 大脑响应：FXServer 中继 game-buddy 的返回（客户端没有 PerformHttpRequest，那是服务器专用 API）

@@ -72,8 +72,8 @@ function BuildState()
     st.context = {
         source = 'fivem',
         weapon_help = 'give_weapon: 给同伴发放白名单枪械并立即手持，车内也能发；参数 weapon=武器名（WEAPON_PISTOL/COMBATPISTOL/REVOLVER/APPISTOL/SMG/ASSAULTSMG/MICROSMG/PUMPSHOTGUN/ASSAULTSHOTGUN/ASSAULTRIFLE/CARBINERIFLE/SPECIALCARBINE/BULLPUPRIFLE/COMPACTRIFLE/SNIPERRIFLE/HEAVYSNIPER/MARKSMANRIFLE/RPG/GRENADELAUNCHER/MINIGUN/RAILGUN/HOMINGLAUNCHER/STUNGUN 等），ammo=弹药量可选默认250；重复下发同一把枪=补充弹药，名单外武器会被拒绝。ped.weapon 为当前持枪名，null 表示未持枪。',
-        shoot_help = 'shoot: 持续射击模式，只打60米内视线可见且正与玩家或你战斗的最近敌对 ped；徒步和乘车都行（车内扫射），找不到目标时待机继续找，stop/follow/goto等移动指令退出。ped.shooting表示实际开火状态，指令不代表命中。',
-        shoot_ped_help = 'shoot_ped: 持续射击模式，打60米内视线可见的最近行人，不限交战状态；玩家用枪瞄准某个行人时优先打他。不会打玩家、动物和尸体，但可能误伤任务 NPC、惊动路人触发通缉；找不到目标待机继续找，stop/follow退出。车内也能打。空手自动补手枪，弹药耗尽自动补充。',
+        shoot_help = 'shoot: 持续射击模式，自动锁定60米内视线可见且正与玩家或你战斗的敌人，一个个击杀，队列由游戏端补充；徒步和乘车都行（车内扫射），找不到目标时待机继续找，stop/follow/goto等移动指令退出。支持带weapon参数一步拿枪开枪。ped.shooting表示实际开火状态，指令不代表命中。',
+        shoot_ped_help = 'shoot_ped: 持续射击模式，自动锁定60米内视线可见的行人一个个击杀，不限交战状态；玩家用枪瞄准某个行人时优先打他。不会打玩家、动物和尸体，但可能误伤任务 NPC、惊动路人触发通缉；找不到目标待机继续找，stop/follow退出。车内也能打。空手自动补手枪，弹药耗尽自动补充。支持带weapon参数一步拿枪开枪。',
         last_action = lastActionResult,
         street = streetName(pc.x, pc.y, pc.z),
         zone = zoneName(pc.x, pc.y, pc.z),

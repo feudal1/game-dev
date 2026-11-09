@@ -197,9 +197,9 @@ int main(int argc,char** argv) {
     vehicleShots=0; lastVehicleShotTarget=0;
     execute({{"action","shoot"}},1);
     assert(mode=="shoot" && vehicleShots==1 && lastVehicleShotTarget==20);
-    visible=false; shootStep(1); // target lost: lock cleared, no new task
-    assert(vehicleShots==1);
-    visible=true; shootStep(1); // target back: re-engage
+    deadEntity=20; shootStep(1); // target dead: lock released, queue empty, no new task
+    assert(vehicleShots==1 && shootTarget==0);
+    deadEntity=0; shootRescanAt=0; shootStep(1); // rescan re-locks it: re-engage
     assert(vehicleShots==2 && lastVehicleShotTarget==20);
     execute({{"action","follow"}},1); assert(mode=="follow");
     companionVehicle=0; attacker=false;
