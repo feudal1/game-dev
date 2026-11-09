@@ -66,6 +66,7 @@ function BuildState()
             st.ped.weapon = pedWeaponName
         end
         st.ped.shooting = IsPedShooting(ped)
+        st.ped.kills = pedKills
     end
 
     st.context = {

@@ -75,6 +75,32 @@ end
 
 local shootTarget = nil
 local shootTaskAt = 0
+local engagedTargets = {}
+
+local function noteEngaged(t)
+    for _, v in ipairs(engagedTargets) do
+        if v == t then return end
+    end
+    if #engagedTargets >= 64 then table.remove(engagedTargets, 1) end
+    engagedTargets[#engagedTargets + 1] = t
+end
+
+-- 统计开过火的目标里死掉的：被同伴打死或同伴伤过都算击杀。
+local function scanKills()
+    for i = #engagedTargets, 1, -1 do
+        local t = engagedTargets[i]
+        if not DoesEntityExist(t) then
+            table.remove(engagedTargets, i)
+        elseif IsEntityDead(t) then
+            table.remove(engagedTargets, i)
+            local ok, damaged = pcall(HasEntityBeenDamagedByEntity, t, ped, true)
+            if ok and damaged then
+                pedKills = pedKills + 1
+                print(('[aiped] kill #%d'):format(pedKills))
+            end
+        end
+    end
+end
 
 local function ensureArmed()
     -- 空手才补一把手枪；弹药见底自动补，持续开火不会打空。
@@ -96,6 +122,7 @@ end
 
 local function engageTarget(target)
     ensureArmed()
+    noteEngaged(target)
     if IsPedInAnyVehicle(ped, false) then
         TaskVehicleShootAtPed(ped, target, 20.0)
     else
@@ -143,6 +170,10 @@ local function shootTick()
         if target then
             engageTarget(target)
             shootTaskAt = now + 1500
+        elseif shootTarget and not IsPedInAnyVehicle(ped, false) then
+            -- 目标丢了：清掉残留任务原地待命，不能退回跟随（跟着走就开不了枪）
+            ClearPedTasks(ped)
+            TaskStandStill(ped, -1)
         end
         shootTarget = target
     end
@@ -152,7 +183,11 @@ local function pedShoot(anyPed)
     if not (ped and DoesEntityExist(ped)) then return false, 'no ped' end
     mode = anyPed and 'shoot_ped' or 'shoot'
     shootTarget = nil
+    ClearPedTasks(ped) -- 射击模式只管开枪，不跟随
     shootTick()
+    if not shootTarget and not IsPedInAnyVehicle(ped, false) then
+        TaskStandStill(ped, -1)
+    end
     return true, shootTarget and 'engaging' or 'watching for target'
 end
 
@@ -248,12 +283,15 @@ RegisterNetEvent('aiped:httpResponse', function(resp)
     end
 end)
 
--- 射击模式维持：每 0.8s 重选目标续火，直到 follow/stop 等指令退出模式
+-- 射击模式维持：每 0.8s 重选目标续火 + 扫描击杀，直到 follow/stop 等指令退出模式
 CreateThread(function()
     while true do
         Wait(800)
-        if ped and DoesEntityExist(ped) and (mode == 'shoot' or mode == 'shoot_ped') then
-            shootTick()
+        if ped and DoesEntityExist(ped) then
+            scanKills()
+            if mode == 'shoot' or mode == 'shoot_ped' then
+                shootTick()
+            end
         end
     end
 end)

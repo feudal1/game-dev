@@ -35,6 +35,8 @@ static int lastAmmo = 0, lastHealthSet = 0;
 static int pedHealth = 100, pedMaxHealth = 200;
 static UINT64 selectedWeapon = 0;
 static bool hasWeapon = false;
+static UINT64 deadEntity = 0, pedKiller = 0;
+static bool companionDamaged = false;
 static UINT64 joaat(const char* s) {
     UINT32 h = 0;
     for (const char* p = s; *p; ++p) { h += (UINT8)*p; h += h << 10; h ^= h >> 6; }
@@ -76,6 +78,9 @@ PUINT64 nativeCall() {
     if (currentHash==0x06843DA7060A026B) ++teleports;
     if (currentHash==0xA3EE4A07279BB9DB) result[0]=(companionVehicle && (int)args.at(1)==companionVehicle)?1:0; // IS_PED_IN_VEHICLE
     if (currentHash==0xF75B0D629E1C063D) { ++warps; warpSeat=int(args.at(2)); } // SET_PED_INTO_VEHICLE
+    if (currentHash==0x5F9532F3B5CC2551) result[0]=(args.at(0)==deadEntity)?1:0; // IS_ENTITY_DEAD
+    if (currentHash==0xC86D67D52A707CF8) result[0]=(args.at(1)==9 && companionDamaged)?1:0; // HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY
+    if (currentHash==0x93C8B64DEB84728C) result[0]=pedKiller; // _GET_PED_KILLER
     if (currentHash==0x997ABD671D25CA0B) result[0]=(args.at(0)==9 && companionVehicle)?1:0; // IS_PED_IN_ANY_VEHICLE
     if (currentHash==0x3FEF770D40960D5A) { Vector3 c{}; auto it=entCoords.find(args.at(0)); if (it!=entCoords.end()) c=it->second; memcpy(result,&c,sizeof(c)); } // GET_ENTITY_COORDS
     if (currentHash==0x29439776AAA00A62) result[0]=vehicleClass; // GET_VEHICLE_CLASS
@@ -204,6 +209,20 @@ int main(int argc,char** argv) {
     execute({{"action","shoot"}},1);
     assert(weaponGiven==givesBefore+1 && clipSets==clipsBefore+1 && shots==shotsBefore2+1);
     ammoInWeapon=500; attacker=false; selectedWeapon=0;
+    execute({{"action","stop"}},1);
+    // Kill counter: engaged targets that die count only when the companion
+    // dealt the damage or is recorded as killer; ped.kills is reported.
+    companionKills=0; engagedPeds.clear(); deadEntity=0; companionDamaged=false; pedKiller=0;
+    attacker=true; visible=true;
+    execute({{"action","shoot"}},1); // engages ped 20
+    deadEntity=20; companionDamaged=true;
+    scanKills();
+    assert(companionKills==1 && snapshot(1)["ped"]["kills"].get<int>()==1);
+    engageTarget(30); deadEntity=30; companionDamaged=false; pedKiller=77;
+    scanKills(); assert(companionKills==1); // killed by someone else: not counted
+    engageTarget(40); deadEntity=40; pedKiller=9;
+    scanKills(); assert(companionKills==2); // recorded killer is the companion
+    deadEntity=0; companionDamaged=false; pedKiller=0; attacker=false;
     execute({{"action","stop"}},1);
     // heal: full restore by default, amount capped at max, full health rejected.
     pedHealth=200; execute({{"action","heal"}},1); assert(healthSets==0);

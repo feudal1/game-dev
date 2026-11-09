@@ -9,6 +9,7 @@
 #include <cmath>
 #include <algorithm>
 #include <deque>
+#include <vector>
 #include "main.h"
 #include "natives.h"
 #include "json.hpp"
@@ -61,6 +62,8 @@ static std::string companionWeapon;
 static Hash companionWeaponHash = 0;
 struct CmdResult { bool ok=false; std::string detail; };
 static json lastActionResult = nullptr;
+static int companionKills = 0;
+static std::vector<Ped> engagedPeds; // recent shoot targets scanned for deaths
 struct SpeedSample { ULONGLONG at; int kmh; bool inVehicle; };
 static std::deque<SpeedSample> speedHistory;
 static void recordSpeed(ULONGLONG now, int kmh, bool inVehicle) {
@@ -215,6 +218,8 @@ static CmdResult spawnCompanion(Ped player) {
     UI::_ADD_TEXT_COMPONENT_STRING(str("AI Companion"));
     UI::END_TEXT_COMMAND_SET_BLIP_NAME(companionBlip);
     mode = "follow";
+    companionKills = 0;
+    engagedPeds.clear();
     log("Companion spawned");
     return {true,""};
 }
@@ -353,12 +358,33 @@ static void ensureArmed() {
         if (maxClip>0) WEAPON::SET_AMMO_IN_CLIP(companion,cur,maxClip);
     }
 }
+static void noteEngaged(Ped target) {
+    for (auto p:engagedPeds) if (p==target) return;
+    if (engagedPeds.size()>=64) engagedPeds.erase(engagedPeds.begin());
+    engagedPeds.push_back(target);
+}
 static void engageTarget(Ped target) {
     ensureArmed();
+    noteEngaged(target);
     if (PED::IS_PED_IN_ANY_VEHICLE(companion,false))
         AI::TASK_VEHICLE_SHOOT_AT_PED(companion,target,20.0f);
     else
         AI::TASK_SHOOT_AT_ENTITY(companion,target,2000,GAMEPLAY::GET_HASH_KEY(str("FIRING_PATTERN_BURST_FIRE_PISTOL")));
+}
+// Count engaged targets that died; killer or companion damage both count.
+static void scanKills() {
+    if (!companion) { engagedPeds.clear(); return; }
+    for (size_t i=engagedPeds.size(); i-->0;) {
+        Ped t=engagedPeds[i];
+        if (!t || !ENTITY::DOES_ENTITY_EXIST(t)) { engagedPeds.erase(engagedPeds.begin()+i); continue; }
+        if (!ENTITY::IS_ENTITY_DEAD(t)) continue;
+        engagedPeds.erase(engagedPeds.begin()+i);
+        if (PED::_GET_PED_KILLER(t)==companion
+            || ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY(t,companion,true)) {
+            ++companionKills;
+            log("Companion kill #"+std::to_string(companionKills));
+        }
+    }
 }
 // Persistent shoot mode: re-pick a target every tick and keep firing until a
 // movement command (follow/stop/goto/...) leaves the mode.
@@ -371,6 +397,7 @@ static void shootStep(Ped player) {
     ULONGLONG now=GetTickCount64();
     if (target!=shootTarget || now>=shootTaskAt) {
         if (target) { engageTarget(target); shootTaskAt=now+1500; }
+        else if (shootTarget) { AI::CLEAR_PED_TASKS(companion); AI::TASK_STAND_STILL(companion,-1); }
         shootTarget=target;
     }
 }
@@ -394,11 +421,13 @@ static CmdResult execute(const json& c, Ped player) {
         mode=anyPed?"shoot_ped":"shoot";
         shootTarget=pickShootTarget(player,anyPed);
         shootTaskAt=GetTickCount64()+1500;
+        AI::CLEAR_PED_TASKS(companion); // drop any follow/walk task: shoot mode holds position
         if (shootTarget) {
             engageTarget(shootTarget);
             log(anyPed?"Shooting at ped":"Shooting at visible attacker");
             return {true,"engaging"};
         }
+        if (!PED::IS_PED_IN_ANY_VEHICLE(companion,false)) AI::TASK_STAND_STILL(companion,-1);
         log("Shoot mode: no target yet, keeps scanning");
         return {true,"watching for target"};
     }
@@ -496,7 +525,8 @@ static json snapshot(Ped player) {
             {"dist",hasCompanion?distance(p,q):-1},{"mode",hasCompanion?mode:"paused"},
             {"in_vehicle",hasCompanion && bool(PED::IS_PED_IN_ANY_VEHICLE(companion,false))},
             {"weapon",weaponJson},
-            {"shooting",hasCompanion && bool(PED::IS_PED_SHOOTING(companion))}}},
+            {"shooting",hasCompanion && bool(PED::IS_PED_SHOOTING(companion))},
+            {"kills",companionKills}}},
         {"context",{{"source","gta5-story"},{"game","GTA5 Legacy story mode"},
             {"cutscene",bool(CUTSCENE::IS_CUTSCENE_ACTIVE())},
             {"last_action",lastActionResult},
@@ -604,6 +634,7 @@ static void ScriptMain() {
         lastTick=GetTickCount64();
         auto p=ENTITY::GET_ENTITY_COORDS(player,true), q=ENTITY::GET_ENTITY_COORDS(companion,true);
         shootStep(player);
+        scanKills();
         if (mode=="follow" && GetTickCount64()>=climbUntil && !PED::IS_PED_IN_ANY_VEHICLE(companion,true)) {
             if (distance(p,q)>60) {
                 // Wait for the player to come back rather than teleporting after them.

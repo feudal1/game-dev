@@ -5,6 +5,7 @@ gotoTarget = nil
 pendingSay = nil     -- { text =, expires = }
 pedWeaponName = nil  -- give_weapon 发放的武器名（brain.lua 维护，state.lua 上报）
 pedWeaponHash = nil
+pedKills = 0         -- 同伴击杀数（brain.lua 统计，state.lua 上报）
 lastActionResult = nil -- 最近一次 AI 动作结果 {action,ok,detail}（brain.lua 写，state.lua 上报）
 
 local function chatMsg(text)
@@ -51,6 +52,7 @@ function spawnPed(modelName)
     mode = 'follow'
     pedWeaponName = nil
     pedWeaponHash = nil
+    pedKills = 0
     lastActionResult = nil
     chatMsg('AI 人物已生成，用 /aiped 加内容 和 TA 聊天')
 end
@@ -63,6 +65,7 @@ function deletePed()
     pendingSay = nil
     pedWeaponName = nil
     pedWeaponHash = nil
+    pedKills = 0
     lastActionResult = nil
 end
 
