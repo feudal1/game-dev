@@ -134,10 +134,9 @@ int main(int argc,char** argv) {
     removeCompanion(); freeSeats=6;
     spawnCompanion(1); assert(companion==9 && vehicleSpawns==2 && selectedSeat==1);
     removeCompanion(); freeSeats=0;
-    auto deferred=spawnCompanion(1); assert(!deferred.ok && deferred.detail=="no empty passenger seat");
-    assert(companion==0 && vehicleSpawns==2 && groundSpawns==0);
-    playerInVehicle=false;
-    spawnCompanion(1); assert(companion==9 && groundSpawns==1);
+    auto fullCar=spawnCompanion(1); assert(fullCar.ok && companion==9 && groundSpawns==1 && vehicleSpawns==2);
+    removeCompanion(); playerInVehicle=false;
+    spawnCompanion(1); assert(companion==9 && groundSpawns==2);
     playerInVehicle=true; freeSeats=7;
     companion=9;
     execute({{"action","shoot"}},1); assert(shots==0);
