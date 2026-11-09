@@ -22,10 +22,11 @@ static bool playerInVehicle = true;
 static int climbs = 0;
 static bool mission = false;
 static bool attacker = false, visible = true;
-static int shots = 0;
-static Ped lastShotTarget = 0;
+static int shots = 0, vehicleShots = 0;
+static Ped lastShotTarget = 0, lastVehicleShotTarget = 0;
 static bool pedHuman = true, aimHit = false;
 static Entity aimEntity = 0;
+static int ammoInWeapon = 500, maxClipInWeapon = 30, clipSets = 0;
 static bool addonMissing = false;
 static Hash spawnedModel = 0;
 static int weaponGiven = 0, weaponEquipped = 0, healthSets = 0;
@@ -46,7 +47,11 @@ PUINT64 nativeCall() {
     std::fill(std::begin(result),std::end(result),0);
     if (currentHash==0x4859F1FC66A6278E) result[0]=attacker;
     if (currentHash==0xFCDFF7B72D23A1AC) result[0]=visible;
-    if (currentHash==0x08DA95E8298AE772) { assert(args.at(0)==9 && args.at(2)==3000); lastShotTarget=(Ped)args.at(1); ++shots; }
+    if (currentHash==0x08DA95E8298AE772) { assert(args.at(0)==9 && args.at(2)==2000); lastShotTarget=(Ped)args.at(1); ++shots; }
+    if (currentHash==0x10AB107B887214D8) { assert(args.at(0)==9); lastVehicleShotTarget=(Ped)args.at(1); ++vehicleShots; } // TASK_VEHICLE_SHOOT_AT_PED
+    if (currentHash==0x015A522136D7F951) result[0]=ammoInWeapon; // GET_AMMO_IN_PED_WEAPON
+    if (currentHash==0xA38DCFFCEA8962FA) result[0]=maxClipInWeapon; // GET_MAX_AMMO_IN_CLIP
+    if (currentHash==0xDCD2A934D65CB497) ++clipSets; // SET_AMMO_IN_CLIP
     if (currentHash==0xB980061DA992779D) result[0]=pedHuman; // IS_PED_HUMAN
     if (currentHash==0x2975C866E6713290) { result[0]=aimHit?1:0; if (aimHit) *reinterpret_cast<Entity*>(args.at(1))=aimEntity; }
     if (currentHash==0x524AC5ECEA15343E) result[0]=1; // IS_ENTITY_A_PED
@@ -129,7 +134,8 @@ int main(int argc,char** argv) {
     removeCompanion(); freeSeats=6;
     spawnCompanion(1); assert(companion==9 && vehicleSpawns==2 && selectedSeat==1);
     removeCompanion(); freeSeats=0;
-    spawnCompanion(1); assert(companion==0 && vehicleSpawns==2 && groundSpawns==0);
+    auto deferred=spawnCompanion(1); assert(!deferred.ok && deferred.detail=="no empty passenger seat");
+    assert(companion==0 && vehicleSpawns==2 && groundSpawns==0);
     playerInVehicle=false;
     spawnCompanion(1); assert(companion==9 && groundSpawns==1);
     playerInVehicle=true; freeSeats=7;
@@ -153,7 +159,7 @@ int main(int argc,char** argv) {
     execute({{"action","climb"}},1); assert(climbs==1);
     // give_weapon: whitelist enforced, weapon equipped, reported in snapshot.
     weaponGiven=0; weaponEquipped=0; healthSets=0; pedHealth=40; pedMaxHealth=200;
-    execute({{"action","give_weapon"},{"weapon","WEAPON_NUKE"}},1);
+    assert(!execute({{"action","give_weapon"},{"weapon","WEAPON_NUKE"}},1).ok);
     assert(weaponGiven==0);
     execute({{"action","give_weapon"},{"weapon","WEAPON_ASSAULTRIFLE"},{"ammo",300}},1);
     assert(weaponGiven==1 && weaponEquipped==1 && lastWeaponHash==joaat("WEAPON_ASSAULTRIFLE") && lastAmmo==300);
@@ -171,7 +177,7 @@ int main(int argc,char** argv) {
     // shoot_ped: any visible human ped, no combat required; player-aimed entity wins.
     shots=0; lastShotTarget=0; pedHuman=true; aimHit=false;
     execute({{"action","shoot_ped"}},1);
-    assert(shots==1 && lastShotTarget==20 && mode=="shoot");
+    assert(shots==1 && lastShotTarget==20 && mode=="shoot_ped");
     execute({{"action","stop"}},1);
     aimHit=true; aimEntity=30;
     execute({{"action","shoot_ped"}},1);
@@ -179,8 +185,27 @@ int main(int argc,char** argv) {
     execute({{"action","stop"}},1);
     aimHit=false; aimEntity=0; pedHuman=false;
     int shotsBefore=shots;
-    execute({{"action","shoot_ped"}},1); assert(shots==shotsBefore); // no human ped in range
+    execute({{"action","shoot_ped"}},1); assert(shots==shotsBefore && mode=="shoot_ped"); // no target: mode persists, keeps scanning
     pedHuman=true;
+    // Persistent shoot mode + in-vehicle fire: shootStep re-engages on target
+    // change/loss and uses TASK_VEHICLE_SHOOT_AT_PED while aboard.
+    companionVehicle=200; attacker=true; visible=true;
+    vehicleShots=0; lastVehicleShotTarget=0;
+    execute({{"action","shoot"}},1);
+    assert(mode=="shoot" && vehicleShots==1 && lastVehicleShotTarget==20);
+    visible=false; shootStep(1); // target lost: lock cleared, no new task
+    assert(vehicleShots==1);
+    visible=true; shootStep(1); // target back: re-engage
+    assert(vehicleShots==2 && lastVehicleShotTarget==20);
+    execute({{"action","follow"}},1); assert(mode=="follow");
+    companionVehicle=0; attacker=false;
+    // Ammo top-up: low reserve ammo triggers a give + clip refill while engaging.
+    selectedWeapon=joaat("WEAPON_ASSAULTRIFLE"); attacker=true; visible=true;
+    ammoInWeapon=10; int givesBefore=weaponGiven, clipsBefore=clipSets, shotsBefore2=shots;
+    execute({{"action","shoot"}},1);
+    assert(weaponGiven==givesBefore+1 && clipSets==clipsBefore+1 && shots==shotsBefore2+1);
+    ammoInWeapon=500; attacker=false; selectedWeapon=0;
+    execute({{"action","stop"}},1);
     // heal: full restore by default, amount capped at max, full health rejected.
     pedHealth=200; execute({{"action","heal"}},1); assert(healthSets==0);
     pedHealth=40; execute({{"action","heal"}},1); assert(healthSets==1 && lastHealthSet==200);
@@ -199,8 +224,7 @@ int main(int argc,char** argv) {
     assert(selectedSeat==0 && enterCalls==1);
     freeSeats=6; execute({{"action","enter_vehicle"}},1);
     assert(selectedSeat==1 && enterCalls==2);
-    freeSeats=0; execute({{"action","enter_vehicle"}},1);
-    assert(enterCalls==2); // never falls back to driver or any-seat
+    freeSeats=0; assert(!execute({{"action","enter_vehicle"}},1).ok && enterCalls==2); // never falls back to driver or any-seat
     execute({{"action","goto"},{"x",10.0},{"y",20.0},{"z",30.0}},1);
     assert(mode=="goto" && destination.x==10 && destination.y==20);
     execute({{"action","follow"}},1); assert(mode=="follow");
@@ -208,7 +232,8 @@ int main(int argc,char** argv) {
     execute({{"action","wander"}},1); assert(mode=="wander");
     // recall warps into a free passenger seat; teleport alias works; missions no longer block.
     freeSeats=7; companionVehicle=0;
-    execute({{"action","recall"}},1); assert(mode=="follow" && warps==1 && warpSeat==0 && teleports==0);
+    auto recalled=execute({{"action","recall"}},1); assert(recalled.ok && recalled.detail=="warped into seat 0");
+    assert(mode=="follow" && warps==1 && warpSeat==0 && teleports==0);
     execute({{"action","teleport"}},1); assert(warps==2 && warpSeat==0);
     mission=true;
     execute({{"action","recall"}},1); assert(warps==3);

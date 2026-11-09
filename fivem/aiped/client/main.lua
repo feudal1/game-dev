@@ -1,11 +1,11 @@
 -- AI 陪玩人物主逻辑：生成/删除、跟随、头顶说话、/aiped 指令
 ped = nil            -- 当前 AI 人物句柄（state.lua / brain.lua 共用）
-mode = 'follow'      -- follow | goto | wander | stop | veh | shoot
+mode = 'follow'      -- follow | goto | wander | stop | veh | shoot | shoot_ped
 gotoTarget = nil
 pendingSay = nil     -- { text =, expires = }
 pedWeaponName = nil  -- give_weapon 发放的武器名（brain.lua 维护，state.lua 上报）
 pedWeaponHash = nil
-shootUntil = 0       -- shoot 模态的结束时刻（GetGameTimer 毫秒）
+lastActionResult = nil -- 最近一次 AI 动作结果 {action,ok,detail}（brain.lua 写，state.lua 上报）
 
 local function chatMsg(text)
     TriggerEvent('chat:addMessage', { color = { 255, 180, 80 }, args = { 'AI', text } })
@@ -51,7 +51,7 @@ function spawnPed(modelName)
     mode = 'follow'
     pedWeaponName = nil
     pedWeaponHash = nil
-    shootUntil = 0
+    lastActionResult = nil
     chatMsg('AI 人物已生成，用 /aiped 加内容 和 TA 聊天')
 end
 
@@ -63,7 +63,7 @@ function deletePed()
     pendingSay = nil
     pedWeaponName = nil
     pedWeaponHash = nil
-    shootUntil = 0
+    lastActionResult = nil
 end
 
 function respawnPed()
@@ -79,9 +79,6 @@ CreateThread(function()
         if ped and DoesEntityExist(ped) and not IsEntityDead(ped) then
             local p = PlayerPedId()
             local d = #(GetEntityCoords(ped) - GetEntityCoords(p))
-            if mode == 'shoot' and GetGameTimer() >= shootUntil then
-                mode = 'follow'
-            end
             if mode == 'follow' and not IsPedInAnyVehicle(ped, true) then
                 if d > 60.0 and Config.TeleportIfFar then
                     local pos = GetOffsetFromEntityInWorldCoords(p, 0.0, Config.SpawnDistance, 0.0)

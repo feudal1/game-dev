@@ -42,7 +42,8 @@ static ULONGLONG driveUntil = 0, driveEnterAt = 0, driveTaskAt = 0, driveLeaveAt
 static bool enabled = true;
 static bool cutscenePaused = false;
 static ULONGLONG climbUntil = 0;
-static ULONGLONG shootUntil = 0;
+static Ped shootTarget = 0;
+static ULONGLONG shootTaskAt = 0;
 static const char* const kWeaponWhitelist[] = {
     "WEAPON_PISTOL","WEAPON_COMBATPISTOL","WEAPON_APPISTOL","WEAPON_STUNGUN","WEAPON_FLAREGUN",
     "WEAPON_GADGETPISTOL","WEAPON_MARKSMANPISTOL","WEAPON_REVOLVER","WEAPON_DOUBLEACTION",
@@ -58,6 +59,8 @@ static const char* const kWeaponWhitelist[] = {
 };
 static std::string companionWeapon;
 static Hash companionWeaponHash = 0;
+struct CmdResult { bool ok=false; std::string detail; };
+static json lastActionResult = nullptr;
 struct SpeedSample { ULONGLONG at; int kmh; bool inVehicle; };
 static std::deque<SpeedSample> speedHistory;
 static void recordSpeed(ULONGLONG now, int kmh, bool inVehicle) {
@@ -151,13 +154,16 @@ static void removeCompanion(bool deactivateBridge = true) {
     climbUntil = 0;
     companionWeapon.clear();
     companionWeaponHash = 0;
+    shootTarget = 0;
+    shootTaskAt = 0;
     std::lock_guard<std::mutex> guard(bridgeMutex);
     if (deactivateBridge) bridgeActive = false;
     ++epoch;
     responseCommands = pendingEvents = json::array();
     latestState = nullptr;
+    lastActionResult = nullptr;
 }
-static void spawnCompanion(Ped player) {
+static CmdResult spawnCompanion(Ped player) {
     Hash model = GAMEPLAY::GET_HASH_KEY(str(companionModel));
     // Streamed DLC peds may report in_cdimage=false; try loading first.
     STREAMING::REQUEST_MODEL(model);
@@ -173,7 +179,7 @@ static void spawnCompanion(Ped player) {
         deadline = GetTickCount64()+5000;
         while (!STREAMING::HAS_MODEL_LOADED(model) && GetTickCount64()<deadline) WAIT(50);
     }
-    if (!STREAMING::HAS_MODEL_LOADED(model)) { log("Model load timed out"); return; }
+    if (!STREAMING::HAS_MODEL_LOADED(model)) { log("Model load timed out"); return {false,"model load timed out"}; }
     // Local spawning must work even when the brain is unavailable.
     auto vehicle = PED::GET_VEHICLE_PED_IS_IN(player,false);
     if (vehicle) {
@@ -184,7 +190,7 @@ static void spawnCompanion(Ped player) {
         if (passengerSeat<0) {
             STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
             log("Spawn deferred: no empty passenger seat");
-            return;
+            return {false,"no empty passenger seat"};
         }
         companion = PED::CREATE_PED_INSIDE_VEHICLE(vehicle,4,model,passengerSeat,false,false);
     } else {
@@ -192,7 +198,7 @@ static void spawnCompanion(Ped player) {
         companion = PED::CREATE_PED(4, model, p.x,p.y,p.z,ENTITY::GET_ENTITY_HEADING(player), false,false);
     }
     STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
-    if (!companion) { log("Companion creation failed"); return; }
+    if (!companion) { log("Companion creation failed"); return {false,"companion creation failed"}; }
     ENTITY::SET_ENTITY_AS_MISSION_ENTITY(companion,true,true);
     ENTITY::SET_ENTITY_INVINCIBLE(companion,true);
     PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(companion,true);
@@ -209,6 +215,7 @@ static void spawnCompanion(Ped player) {
     UI::END_TEXT_COMMAND_SET_BLIP_NAME(companionBlip);
     mode = "follow";
     log("Companion spawned");
+    return {true,""};
 }
 
 static Vehicle vehicleFor(Ped player) {
@@ -282,150 +289,193 @@ static void driveStep(Ped player, Vector3 q) {
         driveTaskAt=now+3000;
     }
 }
-static void recallCompanion(Ped player) {
+static CmdResult recallCompanion(Ped player) {
     if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion) || ENTITY::IS_ENTITY_DEAD(companion)) {
         removeCompanion();
-        spawnCompanion(player);
-        return;
+        return spawnCompanion(player);
     }
     mode="follow";
     AI::CLEAR_PED_TASKS_IMMEDIATELY(companion);
     auto vehicle=PED::GET_VEHICLE_PED_IS_IN(player,false);
     if (vehicle) {
-        if (PED::IS_PED_IN_VEHICLE(companion,vehicle,false)) { log("Companion recalled"); return; }
+        if (PED::IS_PED_IN_VEHICLE(companion,vehicle,false)) { log("Companion recalled"); return {true,"already aboard"}; }
         for (int seat=0;seat<VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(vehicle);++seat) {
             if (VEHICLE::IS_VEHICLE_SEAT_FREE(vehicle,seat)) {
                 PED::SET_PED_INTO_VEHICLE(companion,vehicle,seat);
                 log("Companion warped into vehicle seat "+std::to_string(seat));
-                return;
+                return {true,"warped into seat "+std::to_string(seat)};
             }
         }
     }
     auto nearby=ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(player,1.5f,1.5f,0);
     ENTITY::SET_ENTITY_COORDS(companion,nearby.x,nearby.y,nearby.z,false,false,false,true);
     log("Companion recalled");
+    return {true,"teleported"};
 }
-// Arm when needed and fire 3s at target; shared by shoot (combatants) and shoot_ped (anyone).
-static void fireAt(Ped target) {
-    // Keep a weapon the AI asked for; only arm a pistol when completely unarmed.
-    if (WEAPON::GET_SELECTED_PED_WEAPON(companion)==GAMEPLAY::GET_HASH_KEY(str("WEAPON_UNARMED")))
-        WEAPON::GIVE_WEAPON_TO_PED(companion,GAMEPLAY::GET_HASH_KEY(str("WEAPON_PISTOL")),60,false,true);
-    AI::TASK_SHOOT_AT_ENTITY(companion,target,3000,GAMEPLAY::GET_HASH_KEY(str("FIRING_PATTERN_BURST_FIRE_PISTOL")));
-    shootUntil=GetTickCount64()+3000; mode="shoot";
+static bool isShootMode() { return mode=="shoot" || mode=="shoot_ped"; }
+// shoot = visible combatants only; shoot_ped = any visible human ped. The
+// player's aimed ped wins for shoot_ped, then the nearest valid target within 60m.
+static Ped pickShootTarget(Ped player, bool anyPed) {
+    Ped peds[128]; int count=worldGetAllPeds(peds,128);
+    Ped target=0; float best=60;
+    auto origin=ENTITY::GET_ENTITY_COORDS(companion,true);
+    auto consider=[&](Ped candidate) {
+        if (!candidate || candidate==player || candidate==companion || ENTITY::IS_ENTITY_DEAD(candidate)) return;
+        if (anyPed && !PED::IS_PED_HUMAN(candidate)) return;
+        if (!anyPed && !PED::IS_PED_IN_COMBAT(candidate,player) && !PED::IS_PED_IN_COMBAT(candidate,companion)) return;
+        float d=distance(origin,ENTITY::GET_ENTITY_COORDS(candidate,true));
+        if (d<best && ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY(companion,candidate,17)) { best=d; target=candidate; }
+    };
+    if (anyPed) {
+        Entity aimed=0;
+        if (PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT(PLAYER::PLAYER_ID(),&aimed) && aimed
+            && aimed!=player && aimed!=companion && ENTITY::IS_ENTITY_A_PED(aimed))
+            consider((Ped)aimed);
+    }
+    if (!target) for (int i=0;i<count;++i) consider(peds[i]);
+    return target;
 }
-static void execute(const json& c, Ped player) {
-    if (!c.is_object()) return;
+// Keep a weapon the AI asked for; only arm a pistol when completely unarmed,
+// and top up ammo so sustained fire does not stall.
+static void ensureArmed() {
+    Hash unarmed=GAMEPLAY::GET_HASH_KEY(str("WEAPON_UNARMED"));
+    if (WEAPON::GET_SELECTED_PED_WEAPON(companion)==unarmed) {
+        Hash pistol=GAMEPLAY::GET_HASH_KEY(str("WEAPON_PISTOL"));
+        WEAPON::GIVE_WEAPON_TO_PED(companion,pistol,60,false,true);
+        if (!companionWeaponHash) { companionWeapon="WEAPON_PISTOL"; companionWeaponHash=pistol; }
+    }
+    Hash cur=WEAPON::GET_SELECTED_PED_WEAPON(companion);
+    int ammo=cur&&cur!=unarmed?WEAPON::GET_AMMO_IN_PED_WEAPON(companion,cur):-1;
+    if (ammo>=0 && ammo<30) {
+        WEAPON::GIVE_WEAPON_TO_PED(companion,cur,300,false,false);
+        int maxClip=WEAPON::GET_MAX_AMMO_IN_CLIP(companion,cur,true);
+        if (maxClip>0) WEAPON::SET_AMMO_IN_CLIP(companion,cur,maxClip);
+    }
+}
+static void engageTarget(Ped target) {
+    ensureArmed();
+    if (PED::IS_PED_IN_ANY_VEHICLE(companion,false))
+        AI::TASK_VEHICLE_SHOOT_AT_PED(companion,target,20.0f);
+    else
+        AI::TASK_SHOOT_AT_ENTITY(companion,target,2000,GAMEPLAY::GET_HASH_KEY(str("FIRING_PATTERN_BURST_FIRE_PISTOL")));
+}
+// Persistent shoot mode: re-pick a target every tick and keep firing until a
+// movement command (follow/stop/goto/...) leaves the mode.
+static void shootStep(Ped player) {
+    if (!isShootMode()) { shootTarget=0; shootTaskAt=0; return; }
+    if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion) || ENTITY::IS_ENTITY_DEAD(companion)) {
+        mode="follow"; shootTarget=0; return;
+    }
+    Ped target=pickShootTarget(player,mode=="shoot_ped");
+    ULONGLONG now=GetTickCount64();
+    if (target!=shootTarget || now>=shootTaskAt) {
+        if (target) { engageTarget(target); shootTaskAt=now+1500; }
+        shootTarget=target;
+    }
+}
+static CmdResult execute(const json& c, Ped player) {
+    if (!c.is_object()) return {false,"bad command"};
     std::string action = c.value("action", "");
-    if (action=="recall" || action=="spawn" || action=="respawn" || action=="teleport") recallCompanion(player);
-    else if (action=="climb") {
-        if (PED::IS_PED_IN_ANY_VEHICLE(companion,false) || GetTickCount64()<climbUntil) return;
+    auto reject=[&](const std::string& why) { log(action+" rejected: "+why); return CmdResult{false,why}; };
+    if (action=="recall" || action=="spawn" || action=="respawn" || action=="teleport") return recallCompanion(player);
+    if (action=="climb") {
+        if (PED::IS_PED_IN_ANY_VEHICLE(companion,false)) return {false,"in vehicle"};
+        if (GetTickCount64()<climbUntil) return {true,"cooldown"};
         AI::TASK_CLIMB(companion,true);
         climbUntil=GetTickCount64()+3000;
         mode="follow";
+        return {true,""};
     }
-    else if (action=="shoot") {
-        if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion) || PED::IS_PED_IN_ANY_VEHICLE(companion,false)) return;
-        Ped peds[128]; int count=worldGetAllPeds(peds,128);
-        Ped target=0; float best=60;
-        auto origin=ENTITY::GET_ENTITY_COORDS(companion,true);
-        for (int i=0;i<count;++i) {
-            Ped candidate=peds[i];
-            if (!candidate || candidate==player || candidate==companion || ENTITY::IS_ENTITY_DEAD(candidate)) continue;
-            if (!PED::IS_PED_IN_COMBAT(candidate,player) && !PED::IS_PED_IN_COMBAT(candidate,companion)) continue;
-            float d=distance(origin,ENTITY::GET_ENTITY_COORDS(candidate,true));
-            if (d<best && ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY(companion,candidate,17)) { best=d; target=candidate; }
+    if (action=="shoot" || action=="shoot_ped") {
+        if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion)) return {false,"no companion"};
+        if (mode=="drive") haltDriving(false);
+        bool anyPed=action=="shoot_ped";
+        mode=anyPed?"shoot_ped":"shoot";
+        shootTarget=pickShootTarget(player,anyPed);
+        shootTaskAt=GetTickCount64()+1500;
+        if (shootTarget) {
+            engageTarget(shootTarget);
+            log(anyPed?"Shooting at ped":"Shooting at visible attacker");
+            return {true,"engaging"};
         }
-        if (!target) { log("Shoot rejected: no visible attacker within 60m"); return; }
-        fireAt(target);
-        log("Shooting at visible attacker");
+        log("Shoot mode: no target yet, keeps scanning");
+        return {true,"watching for target"};
     }
-    else if (action=="shoot_ped") {
-        // Any visible human ped, combat state irrelevant: the player can send
-        // the companion after a specific civilian by aiming at them first.
-        if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion) || PED::IS_PED_IN_ANY_VEHICLE(companion,false)) return;
-        Ped target=0; float best=60;
-        auto origin=ENTITY::GET_ENTITY_COORDS(companion,true);
-        Entity aimed=0;
-        if (PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT(PLAYER::PLAYER_ID(),&aimed) && aimed
-            && aimed!=player && aimed!=companion && ENTITY::IS_ENTITY_A_PED(aimed)
-            && PED::IS_PED_HUMAN(aimed) && !ENTITY::IS_ENTITY_DEAD(aimed)) {
-            float d=distance(origin,ENTITY::GET_ENTITY_COORDS(aimed,true));
-            if (d<best && ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY(companion,aimed,17)) { best=d; target=aimed; }
-        }
-        if (!target) {
-            Ped peds[128]; int count=worldGetAllPeds(peds,128);
-            for (int i=0;i<count;++i) {
-                Ped candidate=peds[i];
-                if (!candidate || candidate==player || candidate==companion || ENTITY::IS_ENTITY_DEAD(candidate)) continue;
-                if (!PED::IS_PED_HUMAN(candidate)) continue;
-                float d=distance(origin,ENTITY::GET_ENTITY_COORDS(candidate,true));
-                if (d<best && ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY(companion,candidate,17)) { best=d; target=candidate; }
-            }
-        }
-        if (!target) { log("Shoot_ped rejected: no visible ped within 60m"); return; }
-        fireAt(target);
-        log("Shooting at ped");
-    }
-    else if (action=="give_weapon") {
-        if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion) || PED::IS_PED_IN_ANY_VEHICLE(companion,false)) return;
+    if (action=="give_weapon") {
+        if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion)) return {false,"no companion"};
         std::string w=c.value("weapon","");
         Hash wh=0;
         for (const char* name:kWeaponWhitelist) if (w==name) { wh=GAMEPLAY::GET_HASH_KEY(const_cast<char*>(name)); break; }
-        if (!wh) { log("Weapon rejected: "+w); return; }
+        if (!wh) return reject("weapon not whitelisted: "+w);
         int ammo=std::clamp(c.value("ammo",250),1,9999);
         WEAPON::GIVE_WEAPON_TO_PED(companion,wh,ammo,false,false);
+        int maxClip=WEAPON::GET_MAX_AMMO_IN_CLIP(companion,wh,true);
+        if (maxClip>0) WEAPON::SET_AMMO_IN_CLIP(companion,wh,maxClip);
         WEAPON::SET_CURRENT_PED_WEAPON(companion,wh,true);
         companionWeapon=w; companionWeaponHash=wh;
         log("Gave "+w+" ammo="+std::to_string(ammo));
+        return {true,w};
     }
-    else if (action=="heal") {
+    if (action=="heal") {
         int max=ENTITY::GET_ENTITY_MAX_HEALTH(player), cur=ENTITY::GET_ENTITY_HEALTH(player);
         int amount=std::clamp(c.value("amount",0),0,100000);
         int target=amount?std::min(max,cur+amount):max;
-        if (target<=cur) { log("Heal rejected: already at full health"); return; }
+        if (target<=cur) return reject("already at full health");
         ENTITY::SET_ENTITY_HEALTH(player,target);
         log("Healed player "+std::to_string(cur)+"->"+std::to_string(target));
+        return {true,""};
     }
-    else if (action=="follow") { if (mode=="shoot") AI::CLEAR_PED_TASKS(companion); if (mode=="drive") haltDriving(true); mode="follow"; }
-    else if (action=="stop") { if (mode=="drive") haltDriving(false); mode="stop"; AI::CLEAR_PED_TASKS(companion); AI::TASK_STAND_STILL(companion,-1); }
-    else if (action=="wander") { if (mode=="drive") haltDriving(true); mode="wander"; AI::TASK_WANDER_STANDARD(companion,10,10); }
-    else if (action=="goto" && c.contains("x") && c.contains("y") && c.contains("z")) {
+    if (action=="follow") { if (isShootMode()) AI::CLEAR_PED_TASKS(companion); if (mode=="drive") haltDriving(true); mode="follow"; return {true,""}; }
+    if (action=="stop") { if (mode=="drive") haltDriving(false); mode="stop"; AI::CLEAR_PED_TASKS(companion); AI::TASK_STAND_STILL(companion,-1); return {true,""}; }
+    if (action=="wander") { if (mode=="drive") haltDriving(true); mode="wander"; AI::TASK_WANDER_STANDARD(companion,10,10); return {true,""}; }
+    if (action=="goto") {
+        if (!c.contains("x") || !c.contains("y") || !c.contains("z")) return reject("missing coords");
         destination.x=c.at("x").get<float>(); destination.y=c.at("y").get<float>(); destination.z=c.at("z").get<float>();
-        if (!std::isfinite(destination.x)||!std::isfinite(destination.y)||!std::isfinite(destination.z)) return;
+        if (!std::isfinite(destination.x)||!std::isfinite(destination.y)||!std::isfinite(destination.z)) return reject("bad coords");
         if (mode=="drive") haltDriving(true);
         mode="goto";
         AI::TASK_GO_STRAIGHT_TO_COORD(companion,destination.x,destination.y,destination.z,2,-1,0,0.5f);
-    } else if (action=="drive" && c.contains("x") && c.contains("y") && c.contains("z")) {
+        return {true,""};
+    }
+    if (action=="drive") {
+        if (!c.contains("x") || !c.contains("y") || !c.contains("z")) return reject("missing coords");
         driveDest.x=c.at("x").get<float>(); driveDest.y=c.at("y").get<float>(); driveDest.z=c.at("z").get<float>();
-        if (!std::isfinite(driveDest.x)||!std::isfinite(driveDest.y)||!std::isfinite(driveDest.z)) return;
+        if (!std::isfinite(driveDest.x)||!std::isfinite(driveDest.y)||!std::isfinite(driveDest.z)) return reject("bad coords");
         mode="drive";
         driveUntil=GetTickCount64()+300000;
         driveEnterAt=driveTaskAt=driveLeaveAt=0;
         driveVehicle=0;
         log("Drive requested");
-    } else if (action=="enter_vehicle") {
+        return {true,""};
+    }
+    if (action=="enter_vehicle") {
         auto v=vehicleFor(player);
-        if (!v) return;
-        if (PED::IS_PED_IN_VEHICLE(companion,v,false)) { mode="veh"; return; }
+        if (!v) return {false,"no vehicle nearby"};
+        if (PED::IS_PED_IN_VEHICLE(companion,v,false)) { mode="veh"; return {true,"already aboard"}; }
         for (int seat=0;seat<VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(v);++seat) {
             if (VEHICLE::IS_VEHICLE_SEAT_FREE(v,seat)) {
-                mode="veh"; AI::TASK_ENTER_VEHICLE(companion,v,15000,seat,2,1,0); return;
+                mode="veh"; AI::TASK_ENTER_VEHICLE(companion,v,15000,seat,2,1,0);
+                return {true,""};
             }
         }
-        log("No empty passenger seat; driver seat never selected");
-    } else if (action=="exit_vehicle") {
+        return {false,"no empty passenger seat"};
+    }
+    if (action=="exit_vehicle") {
         if (PED::IS_PED_IN_ANY_VEHICLE(companion,false)) AI::TASK_LEAVE_VEHICLE(companion,PED::GET_VEHICLE_PED_IS_IN(companion,false),0);
         mode="follow";
-    } else if (action=="anim") {
+        return {true,""};
+    }
+    if (action=="anim") {
         auto dict=c.value("dict", ""), name=c.value("name", "");
-        if (dict.empty()||name.empty()) return;
+        if (dict.empty()||name.empty()) return reject("missing dict/name");
         STREAMING::REQUEST_ANIM_DICT(str(dict)); auto deadline=GetTickCount64()+2000;
         while (!STREAMING::HAS_ANIM_DICT_LOADED(str(dict)) && GetTickCount64()<deadline) WAIT(50);
-        if (STREAMING::HAS_ANIM_DICT_LOADED(str(dict))) {
-            AI::TASK_PLAY_ANIM(companion,str(dict),str(name),8,-8,std::clamp(c.value("duration",4000),0,30000),1,0,false,false,false);
-            STREAMING::REMOVE_ANIM_DICT(str(dict));
-        }
+        if (!STREAMING::HAS_ANIM_DICT_LOADED(str(dict))) return {false,"anim dict failed to load"};
+        AI::TASK_PLAY_ANIM(companion,str(dict),str(name),8,-8,std::clamp(c.value("duration",4000),0,30000),1,0,false,false,false);
+        STREAMING::REMOVE_ANIM_DICT(str(dict));
+        return {true,""};
     }
+    return {false,"unknown action"};
 }
 
 static json snapshot(Ped player) {
@@ -448,10 +498,11 @@ static json snapshot(Ped player) {
             {"shooting",hasCompanion && bool(PED::IS_PED_SHOOTING(companion))}}},
         {"context",{{"source","gta5-story"},{"game","GTA5 Legacy story mode"},
             {"cutscene",bool(CUTSCENE::IS_CUTSCENE_ACTIVE())},
-            {"shoot_help","shoot: 徒步时向60米内可见且正与玩家/同伴战斗的最近敌人开火3秒；没有目标则拒绝，不接受任意人物目标。ped.shooting表示实际开火状态，指令不代表命中。stop停止，follow恢复跟随。"},
-            {"shoot_ped_help","shoot_ped: 徒步时向60米内视线可见的最近行人开火3秒，不限交战状态；玩家用枪瞄准某个行人时优先打他。不会打玩家、动物和尸体，但可能误伤任务 NPC、惊动路人触发通缉。无目标则拒绝。空手自动补手枪。stop停止，follow恢复跟随。"},
+            {"last_action",lastActionResult},
+            {"shoot_help","shoot: 持续射击模式，只打60米内视线可见且正与玩家/同伴战斗的最近敌人；徒步和乘车都行（车内扫射），找不到目标时待机继续找，stop/follow/goto等移动指令退出。ped.shooting表示实际开火状态，指令不代表命中。"},
+            {"shoot_ped_help","shoot_ped: 持续射击模式，打60米内视线可见的最近行人，不限交战状态；玩家用枪瞄准某个行人时优先打他。不会打玩家、动物和尸体，但可能误伤任务 NPC、惊动路人触发通缉；找不到目标待机继续找，stop/follow退出。车内也能打。空手自动补手枪，弹药耗尽自动补充。"},
             {"climb_help","支持动：[{\"action\":\"climb\"}]，在人物靠近可攀爬矮墙/栏杆时尝试翻越；不是穿墙，不能翻任意高墙，动作是否成功以之后状态为准。"},
-            {"weapon_help","give_weapon: 徒步时给同伴发放白名单枪械并立即手持；参数 weapon=武器名（WEAPON_PISTOL/COMBATPISTOL/REVOLVER/APPISTOL/SMG/ASSAULTSMG/MICROSMG/PUMPSHOTGUN/ASSAULTSHOTGUN/ASSAULTRIFLE/CARBINERIFLE/SPECIALCARBINE/BULLPUPRIFLE/COMPACTRIFLE/SNIPERRIFLE/HEAVYSNIPER/MARKSMANRIFLE/RPG/GRENADELAUNCHER/MINIGUN/RAILGUN/HOMINGLAUNCHER/STUNGUN 等），ammo=弹药量可选默认250；乘车或名单外武器会被拒绝。ped.weapon 为当前持枪名，null 表示未持枪。"},
+            {"weapon_help","give_weapon: 给同伴发放白名单枪械并立即手持，车内也能发；参数 weapon=武器名（WEAPON_PISTOL/COMBATPISTOL/REVOLVER/APPISTOL/SMG/ASSAULTSMG/MICROSMG/PUMPSHOTGUN/ASSAULTSHOTGUN/ASSAULTRIFLE/CARBINERIFLE/SPECIALCARBINE/BULLPUPRIFLE/COMPACTRIFLE/SNIPERRIFLE/HEAVYSNIPER/MARKSMANRIFLE/RPG/GRENADELAUNCHER/MINIGUN/RAILGUN/HOMINGLAUNCHER/STUNGUN 等），ammo=弹药量可选默认250；重复下发同一把枪=补充弹药并装满弹匣，名单外武器会被拒绝。ped.weapon 为当前持枪名，null 表示未持枪。"},
             {"heal_help","heal: 给玩家回血；不带参数回满生命，amount 可指定回血点数不超过上限；玩家死亡或过场时不可用。"},
             {"recall_help","recall/teleport: 把你瞬移到玩家身边；玩家在车内时直接坐进空副驾驶/后座，车满或玩家徒步时落在玩家旁边地面；任务中也可用；人物缺失时重新生成。"},
             {"drive_help","drive: 同伴找玩家45米内驾驶位空闲的普通车开车去指定坐标，到达或约5分钟超时后下车；不抢玩家当前乘坐的车，摩托/船/飞机/急救等车型不参与；任务中也可用。"},
@@ -538,11 +589,20 @@ static void ScriptMain() {
         }
         json commands;
         { std::lock_guard<std::mutex> guard(bridgeMutex); commands=std::move(responseCommands); responseCommands=json::array(); }
-        for (auto& c:commands) { try { execute(c,player); } catch(const std::exception& e) { log(std::string("Rejected command: ")+e.what()); } }
+        for (auto& c:commands) {
+            try {
+                auto r=execute(c,player);
+                std::string a=c.is_object()?c.value("action",""):"";
+                if (!a.empty()) {
+                    lastActionResult={{"action",a},{"ok",r.ok}};
+                    if (!r.detail.empty()) lastActionResult["detail"]=r.detail;
+                }
+            } catch(const std::exception& e) { log(std::string("Rejected command: ")+e.what()); }
+        }
         if (GetTickCount64()-lastTick<1000) continue;
         lastTick=GetTickCount64();
         auto p=ENTITY::GET_ENTITY_COORDS(player,true), q=ENTITY::GET_ENTITY_COORDS(companion,true);
-        if (mode=="shoot" && GetTickCount64()>=shootUntil) mode="follow";
+        shootStep(player);
         if (mode=="follow" && GetTickCount64()>=climbUntil && !PED::IS_PED_IN_ANY_VEHICLE(companion,true)) {
             if (distance(p,q)>60) {
                 // Wait for the player to come back rather than teleporting after them.

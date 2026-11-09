@@ -70,9 +70,10 @@ function BuildState()
 
     st.context = {
         source = 'fivem',
-        weapon_help = 'give_weapon: 徒步时给同伴发放白名单枪械并立即手持；参数 weapon=武器名（WEAPON_PISTOL/COMBATPISTOL/REVOLVER/APPISTOL/SMG/ASSAULTSMG/MICROSMG/PUMPSHOTGUN/ASSAULTSHOTGUN/ASSAULTRIFLE/CARBINERIFLE/SPECIALCARBINE/BULLPUPRIFLE/COMPACTRIFLE/SNIPERRIFLE/HEAVYSNIPER/MARKSMANRIFLE/RPG/GRENADELAUNCHER/MINIGUN/RAILGUN/HOMINGLAUNCHER/STUNGUN 等），ammo=弹药量可选默认250；乘车或名单外武器会被拒绝。ped.weapon 为当前持枪名，null 表示未持枪。',
-        shoot_help = 'shoot: 徒步时优先射击玩家正在瞄准的目标，否则向60米内可见且正与玩家或你战斗的最近敌对 ped 开火3秒；没有目标则拒绝，不接受任意人物目标，不射玩家。ped.shooting表示实际开火状态，指令不代表命中。stop停止，follow恢复跟随。',
-        shoot_ped_help = 'shoot_ped: 徒步时向60米内视线可见的最近行人开火3秒，不限交战状态；玩家用枪瞄准某个行人时优先打他。不会打玩家、动物和尸体，但可能误伤任务 NPC、惊动路人触发通缉。无目标则拒绝。空手自动补手枪。stop停止，follow恢复跟随。',
+        weapon_help = 'give_weapon: 给同伴发放白名单枪械并立即手持，车内也能发；参数 weapon=武器名（WEAPON_PISTOL/COMBATPISTOL/REVOLVER/APPISTOL/SMG/ASSAULTSMG/MICROSMG/PUMPSHOTGUN/ASSAULTSHOTGUN/ASSAULTRIFLE/CARBINERIFLE/SPECIALCARBINE/BULLPUPRIFLE/COMPACTRIFLE/SNIPERRIFLE/HEAVYSNIPER/MARKSMANRIFLE/RPG/GRENADELAUNCHER/MINIGUN/RAILGUN/HOMINGLAUNCHER/STUNGUN 等），ammo=弹药量可选默认250；重复下发同一把枪=补充弹药，名单外武器会被拒绝。ped.weapon 为当前持枪名，null 表示未持枪。',
+        shoot_help = 'shoot: 持续射击模式，只打60米内视线可见且正与玩家或你战斗的最近敌对 ped；徒步和乘车都行（车内扫射），找不到目标时待机继续找，stop/follow/goto等移动指令退出。ped.shooting表示实际开火状态，指令不代表命中。',
+        shoot_ped_help = 'shoot_ped: 持续射击模式，打60米内视线可见的最近行人，不限交战状态；玩家用枪瞄准某个行人时优先打他。不会打玩家、动物和尸体，但可能误伤任务 NPC、惊动路人触发通缉；找不到目标待机继续找，stop/follow退出。车内也能打。空手自动补手枪，弹药耗尽自动补充。',
+        last_action = lastActionResult,
         street = streetName(pc.x, pc.y, pc.z),
         zone = zoneName(pc.x, pc.y, pc.z),
         time = string.format('%02d:%02d', GetClockHours(), GetClockMinutes()),
