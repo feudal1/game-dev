@@ -37,6 +37,7 @@ static UINT64 selectedWeapon = 0;
 static bool hasWeapon = false;
 static UINT64 deadEntity = 0, pedKiller = 0;
 static bool companionDamaged = false;
+static int pedRelation = 0; // GET_RELATIONSHIP_BETWEEN_PEDS mock (0=Companion)
 static UINT64 joaat(const char* s) {
     UINT32 h = 0;
     for (const char* p = s; *p; ++p) { h += (UINT8)*p; h += h << 10; h ^= h >> 6; }
@@ -81,6 +82,7 @@ PUINT64 nativeCall() {
     if (currentHash==0x5F9532F3B5CC2551) result[0]=(args.at(0)==deadEntity)?1:0; // IS_ENTITY_DEAD
     if (currentHash==0xC86D67D52A707CF8) result[0]=(args.at(1)==9 && companionDamaged)?1:0; // HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY
     if (currentHash==0x93C8B64DEB84728C) result[0]=pedKiller; // _GET_PED_KILLER
+    if (currentHash==0xEBA5AD3A0EAF7121) result[0]=pedRelation; // GET_RELATIONSHIP_BETWEEN_PEDS
     if (currentHash==0x997ABD671D25CA0B) result[0]=(args.at(0)==9 && companionVehicle)?1:0; // IS_PED_IN_ANY_VEHICLE
     if (currentHash==0x3FEF770D40960D5A) { Vector3 c{}; auto it=entCoords.find(args.at(0)); if (it!=entCoords.end()) c=it->second; memcpy(result,&c,sizeof(c)); } // GET_ENTITY_COORDS
     if (currentHash==0x29439776AAA00A62) result[0]=vehicleClass; // GET_VEHICLE_CLASS
@@ -191,6 +193,12 @@ int main(int argc,char** argv) {
     int shotsBefore=shots;
     execute({{"action","shoot_ped"}},1); assert(shots==shotsBefore && mode=="shoot_ped"); // no target: mode persists, keeps scanning
     pedHuman=true;
+    // shoot only picks red-dot hostiles: hate relationship counts without combat.
+    pedRelation=5; shots=0; lastShotTarget=0;
+    execute({{"action","shoot"}},1);
+    assert(shots==1 && lastShotTarget==20 && mode=="shoot");
+    execute({{"action","stop"}},1);
+    pedRelation=0;
     // Persistent shoot mode + in-vehicle fire: shootStep re-engages on target
     // change/loss and uses TASK_VEHICLE_SHOOT_AT_PED while aboard.
     companionVehicle=200; attacker=true; visible=true;

@@ -335,10 +335,18 @@ static std::vector<Ped> pickShootTargets(Ped player, bool anyPed, int limit) {
     Ped peds[128]; int count=worldGetAllPeds(peds,128);
     std::vector<ShootCand> cands;
     auto origin=ENTITY::GET_ENTITY_COORDS(companion,true);
+    // Red-dot hostiles: in combat, or relationship Hate(5)+ toward either side
+    // (Pedestrians=255 excluded). Dislike(4) and below stay untouched.
+    auto relHostile=[](int r){ return r>=5 && r!=255; };
     auto consider=[&](Ped candidate,bool aimed) {
         if (!candidate || candidate==player || candidate==companion || ENTITY::IS_ENTITY_DEAD(candidate)) return;
         if (anyPed && !PED::IS_PED_HUMAN(candidate)) return;
-        if (!anyPed && !PED::IS_PED_IN_COMBAT(candidate,player) && !PED::IS_PED_IN_COMBAT(candidate,companion)) return;
+        if (!anyPed) {
+            bool hostile=PED::IS_PED_IN_COMBAT(candidate,player)||PED::IS_PED_IN_COMBAT(candidate,companion)
+                ||relHostile(PED::GET_RELATIONSHIP_BETWEEN_PEDS(candidate,player))
+                ||relHostile(PED::GET_RELATIONSHIP_BETWEEN_PEDS(player,candidate));
+            if (!hostile) return;
+        }
         float d=distance(origin,ENTITY::GET_ENTITY_COORDS(candidate,true));
         if (d<60 && ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY(companion,candidate,17))
             cands.push_back({candidate,d,aimed});
@@ -591,8 +599,8 @@ static json snapshot(Ped player) {
         {"context",{{"source","gta5-story"},{"game","GTA5 Legacy story mode"},
             {"cutscene",bool(CUTSCENE::IS_CUTSCENE_ACTIVE())},
             {"last_action",lastActionResult},
-            {"shoot_help","shoot: 持续射击模式，自动锁定60米内视线可见且正与玩家/同伴战斗的敌人，一个个击杀，队列由游戏端补充；徒步和乘车都行（车内扫射），找不到目标时待机继续找，stop/follow/goto等移动指令退出。支持带weapon参数一步拿枪开枪。ped.shooting表示实际开火状态，指令不代表命中。"},
-            {"shoot_ped_help","shoot_ped: 持续射击模式，自动锁定60米内视线可见的行人一个个击杀，不限交战状态；玩家用枪瞄准某个行人时优先打他。不会打玩家、动物和尸体，但可能误伤任务 NPC、惊动路人触发通缉；找不到目标待机继续找，stop/follow退出。车内也能打。空手自动补手枪，弹药耗尽自动补充。支持带weapon参数一步拿枪开枪。"},
+            {"shoot_help","shoot: 持续射击模式，只打红点敌人——60米内视线可见、正与玩家/同伴交战或仇视玩家的敌对 ped，不打路人平民；一个个击杀，队列由游戏端补充；徒步和乘车都行（车内扫射），找不到目标时待机继续找，stop/follow/goto等移动指令退出。支持带weapon参数一步拿枪开枪。ped.shooting表示实际开火状态，指令不代表命中。"},
+            {"shoot_ped_help","shoot_ped: 持续射击模式，全都射——打60米内视线可见的所有行人，不限交战状态，平民也打；玩家用枪瞄准某个行人时优先打他。不会打玩家、动物和尸体，但可能误伤任务 NPC、惊动路人触发通缉；找不到目标待机继续找，stop/follow退出。车内也能打。空手自动补手枪，弹药耗尽自动补充。支持带weapon参数一步拿枪开枪。"},
             {"climb_help","支持动：[{\"action\":\"climb\"}]，在人物靠近可攀爬矮墙/栏杆时尝试翻越；不是穿墙，不能翻任意高墙，动作是否成功以之后状态为准。"},
             {"weapon_help","give_weapon: 给同伴发放白名单枪械并立即手持，车内也能发；参数 weapon=武器名（WEAPON_PISTOL/COMBATPISTOL/REVOLVER/APPISTOL/SMG/ASSAULTSMG/MICROSMG/PUMPSHOTGUN/ASSAULTSHOTGUN/ASSAULTRIFLE/CARBINERIFLE/SPECIALCARBINE/BULLPUPRIFLE/COMPACTRIFLE/SNIPERRIFLE/HEAVYSNIPER/MARKSMANRIFLE/RPG/GRENADELAUNCHER/MINIGUN/RAILGUN/HOMINGLAUNCHER/STUNGUN 等），ammo=弹药量可选默认250；重复下发同一把枪=补充弹药并装满弹匣，名单外武器会被拒绝。ped.weapon 为当前持枪名，null 表示未持枪。"},
             {"heal_help","heal: 给玩家回血；不带参数回满生命，amount 可指定回血点数不超过上限；玩家死亡或过场时不可用。"},

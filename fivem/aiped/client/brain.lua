@@ -155,7 +155,16 @@ local function collectShootTargets(anyPed, limit)
         if not c or c == 0 or c == ped or c == p then return end
         if not DoesEntityExist(c) or IsEntityDead(c) or IsPedAPlayer(c) then return end
         if anyPed and not IsPedHuman(c) then return end
-        if needsCombat and not IsPedInCombat(c, p) and not IsPedInCombat(c, ped) then return end
+        if needsCombat then
+            -- 红点敌人：交战中，或与玩家/同伴关系为仇恨(5)+（Pedestrians=255 除外）
+            local hostile = IsPedInCombat(c, p) or IsPedInCombat(c, ped)
+            if not hostile then
+                local r1 = GetRelationshipBetweenPeds(c, p)
+                local r2 = GetRelationshipBetweenPeds(p, c)
+                hostile = (r1 >= 5 and r1 ~= 255) or (r2 >= 5 and r2 ~= 255)
+            end
+            if not hostile then return end
+        end
         local d = #(GetEntityCoords(c) - pc)
         if d >= 60.0 or not HasEntityClearLosToEntity(ped, c, 17) then return end
         list[#list + 1] = { ped = c, dist = d, aimed = aimed }
