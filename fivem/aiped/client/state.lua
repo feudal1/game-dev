@@ -3,6 +3,8 @@ local lastPlayerHealth = nil
 local lastPedHealth = nil
 local lastPlayerVehicle = nil
 local lastVehicleEventAt = 0
+local lastExitEventAt = 0
+local curVehicleName = nil
 
 local function zoneName(x, y, z)
     local ok, label = pcall(GetLabelText, GetNameOfZone(x, y, z))
@@ -121,17 +123,32 @@ function PollEvents()
     end
     lastPlayerHealth = ph
 
-    -- 玩家上车/换车 → board_vehicle 事件（30s 去抖，首次观测只记录不触发）
+    -- 玩家上车/换车 → board_vehicle；下车 → exit_vehicle（各 30s 去抖，首次观测只记录不触发）
     local pv = GetVehiclePedIsIn(p, false)
+    local function vehName(v)
+        local ok, name = pcall(GetLabelText, GetDisplayNameFromVehicleModel(GetEntityModel(v)))
+        return (ok and name and name ~= 'NULL') and name or '载具'
+    end
     if lastPlayerVehicle == nil then
         lastPlayerVehicle = pv
+        if pv ~= 0 then curVehicleName = vehName(pv) end
     elseif pv ~= lastPlayerVehicle then
+        local oldV = lastPlayerVehicle
         lastPlayerVehicle = pv
-        if pv ~= 0 and GetGameTimer() - lastVehicleEventAt >= 30000 then
-            lastVehicleEventAt = GetGameTimer()
-            local ok, name = pcall(GetLabelText, GetDisplayNameFromVehicleModel(GetEntityModel(pv)))
-            queueEvent({ type = 'board_vehicle', who = 'you',
-                         vehicle = (ok and name and name ~= 'NULL') and name or '载具' })
+        local now = GetGameTimer()
+        if pv ~= 0 then
+            curVehicleName = vehName(pv)
+            if now - lastVehicleEventAt >= 30000 then
+                lastVehicleEventAt = now
+                queueEvent({ type = 'board_vehicle', who = 'you', vehicle = curVehicleName })
+            end
+        elseif oldV ~= 0 then
+            local exitName = curVehicleName or ''
+            curVehicleName = nil
+            if now - lastExitEventAt >= 30000 then
+                lastExitEventAt = now
+                queueEvent({ type = 'exit_vehicle', who = 'you', vehicle = exitName })
+            end
         end
     end
 

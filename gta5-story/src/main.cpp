@@ -69,6 +69,8 @@ static std::vector<Ped> engagedPeds; // recent shoot targets scanned for deaths
 static Vehicle lastPlayerVehicle = 0;
 static bool vehicleTracked = false;
 static ULONGLONG lastVehicleEventAt = 0; // board_vehicle events debounced to 30s
+static ULONGLONG lastExitEventAt = 0;    // exit_vehicle events debounced to 30s
+static std::string curVehicleName;       // 车型名：board 时记录、下车事件复用
 struct SpeedSample { ULONGLONG at; int kmh; bool inVehicle; };
 static std::deque<SpeedSample> speedHistory;
 static void recordSpeed(ULONGLONG now, int kmh, bool inVehicle) {
@@ -718,20 +720,25 @@ static void ScriptMain() {
         else if (mode=="drive") driveStep(player,q);
         auto state=snapshot(player); int health=ENTITY::GET_ENTITY_HEALTH(player);
         auto pvNow=PED::GET_VEHICLE_PED_IS_IN(player,false);
-        bool boardEvent=false; std::string boardName;
-        if (!vehicleTracked) { lastPlayerVehicle=pvNow; vehicleTracked=true; }
+        bool boardEvent=false, exitEvent=false; std::string boardName, exitName;
+        auto vehName=[](Vehicle v){ char* vn=VEHICLE::GET_DISPLAY_NAME_FROM_VEHICLE_MODEL(ENTITY::GET_ENTITY_MODEL(v)); return vn?vn:""; };
+        if (!vehicleTracked) { lastPlayerVehicle=pvNow; vehicleTracked=true; if (pvNow) curVehicleName=vehName(pvNow); }
         else if (pvNow!=lastPlayerVehicle) {
-            lastPlayerVehicle=pvNow;
-            if (pvNow!=0 && GetTickCount64()-lastVehicleEventAt>=30000) {
-                lastVehicleEventAt=GetTickCount64(); boardEvent=true;
-                char* vn=VEHICLE::GET_DISPLAY_NAME_FROM_VEHICLE_MODEL(ENTITY::GET_ENTITY_MODEL(pvNow));
-                boardName=vn?vn:"";
+            Vehicle oldV=lastPlayerVehicle; lastPlayerVehicle=pvNow;
+            ULONGLONG now=GetTickCount64();
+            if (pvNow!=0) {
+                curVehicleName=vehName(pvNow);
+                if (now-lastVehicleEventAt>=30000) { lastVehicleEventAt=now; boardEvent=true; boardName=curVehicleName; }
+            } else if (oldV!=0) {
+                exitName=curVehicleName; curVehicleName.clear();
+                if (now-lastExitEventAt>=30000) { lastExitEventAt=now; exitEvent=true; }
             }
         }
         { std::lock_guard<std::mutex> guard(bridgeMutex);
           latestState=std::move(state); bridgeActive=true;
           if (lastHealth && lastHealth-health>=3) pendingEvents.push_back({{"type","damage"},{"who","you"},{"amount",lastHealth-health}});
           if (boardEvent) { pendingEvents.push_back({{"type","board_vehicle"},{"who","you"},{"vehicle",boardName}}); log("Player boarded vehicle"); }
+          if (exitEvent) { pendingEvents.push_back({{"type","exit_vehicle"},{"who","you"},{"vehicle",exitName}}); log("Player exited vehicle"); }
         }
         lastHealth=health;
     }
