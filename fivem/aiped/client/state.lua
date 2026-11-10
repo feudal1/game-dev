@@ -4,6 +4,8 @@ local lastPedHealth = nil
 local lastPlayerVehicle = nil
 local lastVehicleEventAt = 0
 local lastExitEventAt = 0
+local lastTooCloseAt = 0
+local lastVehCloseAt = 0
 local curVehicleName = nil
 
 local function zoneName(x, y, z)
@@ -166,3 +168,42 @@ function PollEvents()
         lastPedHealth = nil
     end
 end
+
+-- 距离传感器（10Hz，独立于状态心跳）：玩家贴脸 / 车辆冲撞 → 事件给 AI；
+-- 危急时自动 TASK_SMART_FLEE_PED 闪避防被压。dodgeUntil 是全局，
+-- main.lua 跟随循环和 brain.lua shootTick 在闪避窗口内暂停常规任务。
+CreateThread(function()
+    while true do
+        Wait(100)
+        if ped and DoesEntityExist(ped) and not IsEntityDead(ped)
+            and not IsPedInAnyVehicle(ped, false) then
+            local p = PlayerPedId()
+            local now = GetGameTimer()
+            local sq = GetEntityCoords(ped)
+            local pd = #(GetEntityCoords(p) - sq)
+            if pd < 2.0 and now - lastTooCloseAt >= 15000 then
+                lastTooCloseAt = now
+                queueEvent({ type = 'too_close', who = 'you',
+                             meters = math.floor(pd * 10 + 0.5) / 10 })
+            end
+            local pv = GetVehiclePedIsIn(p, false)
+            if pv ~= 0 then
+                local vm = #(GetEntityCoords(pv) - sq)
+                local kmh = GetEntitySpeed(pv) * 3.6
+                if vm < 6.0 and kmh > 10 and now - lastVehCloseAt >= 15000 then
+                    lastVehCloseAt = now
+                    queueEvent({ type = 'vehicle_close', who = 'you',
+                                 meters = math.floor(vm * 10 + 0.5) / 10,
+                                 speed_kmh = math.floor(kmh + 0.5) })
+                end
+                if vm < 3.5 and kmh > 15 and now >= (dodgeUntil or 0) then
+                    dodgeUntil = now + 3000
+                    if TaskSmartFleePed then
+                        TaskSmartFleePed(ped, p, 30.0, -1, false, false)
+                    end
+                    print(('[aiped] auto-dodge player vehicle %.0fkm/h @%.1fm'):format(kmh, vm))
+                end
+            end
+        end
+    end
+end)

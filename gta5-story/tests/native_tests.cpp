@@ -38,6 +38,8 @@ static bool hasWeapon = false;
 static UINT64 deadEntity = 0, pedKiller = 0;
 static bool companionDamaged = false;
 static int pedRelation = 0; // GET_RELATIONSHIP_BETWEEN_PEDS mock (0=Companion)
+static int fleeCalls = 0;   // TASK_SMART_FLEE_PED auto-dodge counter
+static std::map<UINT64,float> entSpeed; // GET_ENTITY_SPEED per entity (m/s)
 static UINT64 joaat(const char* s) {
     UINT32 h = 0;
     for (const char* p = s; *p; ++p) { h += (UINT8)*p; h += h << 10; h ^= h >> 6; }
@@ -106,6 +108,8 @@ PUINT64 nativeCall() {
         Vector3 point{}; point.x=300; point.y=400; point.z=0;
         memcpy(result,&point,sizeof(point));
     }
+    if (currentHash==0xD5037BA82E12416F) { float s=0; auto it=entSpeed.find(args.at(0)); if (it!=entSpeed.end()) s=it->second; memcpy(result,&s,sizeof(s)); } // GET_ENTITY_SPEED
+    if (currentHash==0x22B0D0E37CCB840D) ++fleeCalls; // TASK_SMART_FLEE_PED
     return result;
 }
 void scriptWait(DWORD) {}
@@ -310,6 +314,34 @@ int main(int argc,char** argv) {
     driveUntil=0; driveStep(1,vec(0,0,0));
     assert(mode=="follow");
     testVehicleCount=0; entCoords.clear(); mode="follow"; driveVehicle=0; companionVehicle=0; driverPed=0;
+    // Proximity sensor: warns the AI on crowding/vehicle approach and auto-dodges
+    // imminent hits; on-foot companion only, repeats debounced.
+    pendingEvents=json::array(); lastTooCloseAt=lastVehCloseAt=dodgeUntil=0; fleeCalls=0; entSpeed.clear();
+    entCoords[1]=vec(0,0,0); entCoords[9]=vec(0,5,0); entCoords[100]=vec(0,20,0);
+    playerInVehicle=false; companionVehicle=0;
+    proximitySensor(1); // 5m apart on foot: quiet
+    assert(pendingEvents.empty() && fleeCalls==0);
+    entCoords[1]=vec(0,4,0); // player crowds to 1m: too_close once, then debounced
+    proximitySensor(1);
+    assert(pendingEvents.size()==1 && pendingEvents[0]["type"]=="too_close"
+        && pendingEvents[0]["meters"]==1.0);
+    proximitySensor(1); assert(pendingEvents.size()==1);
+    pendingEvents=json::array();
+    playerInVehicle=true; entSpeed[100]=8.4f; // player vehicle ~30km/h
+    entCoords[100]=vec(0,10,0); // 5m out: vehicle_close warning, not yet a dodge
+    proximitySensor(1);
+    assert(pendingEvents.size()==1 && pendingEvents[0]["type"]=="vehicle_close"
+        && pendingEvents[0]["speed_kmh"]==30);
+    entCoords[100]=vec(0,8,0); // 3m at 30km/h: imminent -> auto-dodge once
+    proximitySensor(1);
+    assert(fleeCalls==1 && dodgeUntil>GetTickCount64());
+    proximitySensor(1); assert(fleeCalls==1); // dodge window suppresses re-issue
+    companionVehicle=200; entCoords[100]=vec(0,8,0); entSpeed[100]=20.0f;
+    pendingEvents=json::array(); lastVehCloseAt=0; dodgeUntil=0;
+    proximitySensor(1); // companion aboard a vehicle: sensor idle
+    assert(pendingEvents.empty() && fleeCalls==1);
+    companionVehicle=0; playerInVehicle=true; entCoords.clear(); entSpeed.clear();
+    pendingEvents=json::array(); mode="follow";
     // Removal invalidates in-flight replies and pending commands.
     responseCommands.push_back({{"action","follow"}}); unsigned before=epoch;
     bridgeActive=true; removeCompanion(false); assert(bridgeActive);

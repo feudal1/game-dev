@@ -71,6 +71,10 @@ static bool vehicleTracked = false;
 static ULONGLONG lastVehicleEventAt = 0; // board_vehicle events debounced to 30s
 static ULONGLONG lastExitEventAt = 0;    // exit_vehicle events debounced to 30s
 static std::string curVehicleName;       // 车型名：board 时记录、下车事件复用
+static ULONGLONG lastTooCloseAt = 0;     // too_close events debounced to 15s
+static ULONGLONG lastVehCloseAt = 0;     // vehicle_close events debounced to 15s
+static ULONGLONG lastProxAt = 0;         // proximity sensor poll (~10Hz, faster than the 1s state tick)
+static ULONGLONG dodgeUntil = 0;         // auto-dodge window: pause follow/shoot/drive tasks
 struct SpeedSample { ULONGLONG at; int kmh; bool inVehicle; };
 static std::deque<SpeedSample> speedHistory;
 static void recordSpeed(ULONGLONG now, int kmh, bool inVehicle) {
@@ -101,6 +105,7 @@ static json position(Vector3 p) { return {{"x",p.x},{"y",p.y},{"z",p.z}}; }
 static float distance(Vector3 a, Vector3 b) {
     return std::sqrt((a.x-b.x)*(a.x-b.x)+(a.y-b.y)*(a.y-b.y)+(a.z-b.z)*(a.z-b.z));
 }
+static float round1(float v) { return std::lround(v*10.0f)/10.0f; }
 
 // No game natives may run in this thread. One outstanding request at a time.
 static DWORD WINAPI httpWorker(void*) {
@@ -632,6 +637,37 @@ static json snapshot(Ped player) {
     return state;
 }
 
+// Proximity sensor (on-foot companion only — a seated ped cannot be run over).
+// Queues too_close / vehicle_close events for the AI and auto-dodges with
+// TASK_SMART_FLEE_PED when the player's vehicle is about to hit us. Called at
+// ~10Hz from ScriptMain so a fast car cannot close the gap between state ticks.
+static void proximitySensor(Ped player) {
+    if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion)) return;
+    ULONGLONG now=GetTickCount64();
+    if (PED::IS_PED_IN_ANY_VEHICLE(companion,false)) return;
+    auto sq=ENTITY::GET_ENTITY_COORDS(companion,true);
+    float pd=distance(ENTITY::GET_ENTITY_COORDS(player,true),sq);
+    if (pd<2.0f && now-lastTooCloseAt>=15000) {
+        lastTooCloseAt=now;
+        std::lock_guard<std::mutex> guard(bridgeMutex);
+        pendingEvents.push_back({{"type","too_close"},{"who","you"},{"meters",round1(pd)}});
+    }
+    auto pv=PED::GET_VEHICLE_PED_IS_IN(player,false);
+    if (!pv) return;
+    float vm=distance(ENTITY::GET_ENTITY_COORDS(pv,true),sq);
+    int kmh=(int)(ENTITY::GET_ENTITY_SPEED(pv)*3.6f+0.5f);
+    if (vm<6.0f && kmh>10 && now-lastVehCloseAt>=15000) {
+        lastVehCloseAt=now;
+        std::lock_guard<std::mutex> guard(bridgeMutex);
+        pendingEvents.push_back({{"type","vehicle_close"},{"who","you"},{"meters",round1(vm)},{"speed_kmh",kmh}});
+    }
+    if (vm<3.5f && kmh>15 && now>=dodgeUntil) {
+        dodgeUntil=now+3000;
+        AI::TASK_SMART_FLEE_PED(companion,player,30.0f,-1,false,false);
+        log("Auto-dodge: player vehicle "+std::to_string(kmh)+"km/h at "+std::to_string((int)vm)+"m");
+    }
+}
+
 static void ScriptMain() {
     loadCompanionModel(".\\GameBuddyStory.ini");
     log("Configured companion model: "+companionModel);
@@ -706,18 +742,22 @@ static void ScriptMain() {
             } catch(const std::exception& e) { log(std::string("Rejected command: ")+e.what()); }
         }
         if (!batch.empty()) lastActionResult=std::move(batch);
+        // Proximity sensor runs faster than the 1s state tick: a car at 60km/h
+        // covers ~16m per tick, which would miss the dodge window entirely.
+        if (GetTickCount64()-lastProxAt>=100) { lastProxAt=GetTickCount64(); proximitySensor(player); }
         if (GetTickCount64()-lastTick<1000) continue;
         lastTick=GetTickCount64();
         auto p=ENTITY::GET_ENTITY_COORDS(player,true), q=ENTITY::GET_ENTITY_COORDS(companion,true);
-        shootStep(player);
+        bool dodging=GetTickCount64()<dodgeUntil;
+        if (!dodging) shootStep(player);
         scanKills();
-        if (mode=="follow" && GetTickCount64()>=climbUntil && !PED::IS_PED_IN_ANY_VEHICLE(companion,true)) {
+        if (mode=="follow" && !dodging && GetTickCount64()>=climbUntil && !PED::IS_PED_IN_ANY_VEHICLE(companion,true)) {
             if (distance(p,q)>60) {
                 // Wait for the player to come back rather than teleporting after them.
                 AI::TASK_STAND_STILL(companion,-1);
             } else if (distance(p,q)>3) AI::TASK_FOLLOW_TO_OFFSET_OF_ENTITY(companion,player,1.5f,-1.5f,0,2,-1,2,true);
         } else if (mode=="goto" && distance(q,destination)<2) mode="follow";
-        else if (mode=="drive") driveStep(player,q);
+        else if (mode=="drive" && !dodging) driveStep(player,q);
         auto state=snapshot(player); int health=ENTITY::GET_ENTITY_HEALTH(player);
         auto pvNow=PED::GET_VEHICLE_PED_IS_IN(player,false);
         bool boardEvent=false, exitEvent=false; std::string boardName, exitName;

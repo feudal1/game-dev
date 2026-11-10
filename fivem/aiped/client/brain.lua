@@ -354,7 +354,8 @@ CreateThread(function()
         Wait(800)
         if ped and DoesEntityExist(ped) then
             scanKills()
-            if mode == 'shoot' or mode == 'shoot_ped' then
+            if (mode == 'shoot' or mode == 'shoot_ped')
+                and GetGameTimer() >= (dodgeUntil or 0) then
                 shootTick()
             end
         end

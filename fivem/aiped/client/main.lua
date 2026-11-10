@@ -7,6 +7,7 @@ pedWeaponName = nil  -- give_weapon 发放的武器名（brain.lua 维护，stat
 pedWeaponHash = nil
 pedKills = 0         -- 同伴击杀数（brain.lua 统计，state.lua 上报）
 lastActionResult = nil -- 最近一次 AI 动作结果 {action,ok,detail}（brain.lua 写，state.lua 上报）
+dodgeUntil = 0         -- 自动闪避窗口（state.lua 传感器写）：期间暂停 follow/shoot 任务
 
 local function chatMsg(text)
     TriggerEvent('chat:addMessage', { color = { 255, 180, 80 }, args = { 'AI', text } })
@@ -82,7 +83,8 @@ CreateThread(function()
         if ped and DoesEntityExist(ped) and not IsEntityDead(ped) then
             local p = PlayerPedId()
             local d = #(GetEntityCoords(ped) - GetEntityCoords(p))
-            if mode == 'follow' and not IsPedInAnyVehicle(ped, true) then
+            if mode == 'follow' and GetGameTimer() >= (dodgeUntil or 0)
+                and not IsPedInAnyVehicle(ped, true) then
                 if d > 60.0 and Config.TeleportIfFar then
                     local pos = GetOffsetFromEntityInWorldCoords(p, 0.0, Config.SpawnDistance, 0.0)
                     SetEntityCoords(ped, pos.x, pos.y, pos.z)
