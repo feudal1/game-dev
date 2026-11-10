@@ -198,23 +198,13 @@ static CmdResult spawnCompanion(Ped player) {
     }
     if (!STREAMING::HAS_MODEL_LOADED(model)) { log("Model load timed out"); return {false,"model load timed out"}; }
     // Local spawning must work even when the brain is unavailable.
-    auto vehicle = PED::GET_VEHICLE_PED_IS_IN(player,false);
-    int passengerSeat = -1;
-    if (vehicle) {
-        for (int seat=0;seat<VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(vehicle);++seat) {
-            if (VEHICLE::IS_VEHICLE_SEAT_FREE(vehicle,seat)) { passengerSeat=seat; break; }
-        }
-    }
-    if (vehicle && passengerSeat>=0) {
-        companion = PED::CREATE_PED_INSIDE_VEHICLE(vehicle,4,model,passengerSeat,false,false);
-    } else {
-        // Full car or on foot: spawn on the ground beside the player/vehicle.
-        auto p = ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(player, 1.5f, 1.5f, 0);
-        float gz=0;
-        if (GAMEPLAY::GET_GROUND_Z_FOR_3D_COORD(p.x,p.y,p.z+2.0f,&gz,0)) p.z=gz;
-        companion = PED::CREATE_PED(4, model, p.x,p.y,p.z,ENTITY::GET_ENTITY_HEADING(player), false,false);
-        if (vehicle) log("Spawned beside vehicle: no empty passenger seat");
-    }
+    // Always spawn on foot beside the player — never auto-board the player's
+    // vehicle (occupying a story vehicle can softlock missions); boarding is
+    // only via the explicit enter_vehicle command.
+    auto p = ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(player, 1.5f, 1.5f, 0);
+    float gz=0;
+    if (GAMEPLAY::GET_GROUND_Z_FOR_3D_COORD(p.x,p.y,p.z+2.0f,&gz,0)) p.z=gz;
+    companion = PED::CREATE_PED(4, model, p.x,p.y,p.z,ENTITY::GET_ENTITY_HEADING(player), false,false);
     STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED(model);
     if (!companion) { log("Companion creation failed"); return {false,"companion creation failed"}; }
     ENTITY::SET_ENTITY_AS_MISSION_ENTITY(companion,true,true);

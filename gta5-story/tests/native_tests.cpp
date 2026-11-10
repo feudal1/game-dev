@@ -75,7 +75,7 @@ PUINT64 nativeCall() {
         spawnedModel=static_cast<Hash>(args.at(2));
         selectedSeat=int(args.at(3)); ++vehicleSpawns; result[0]=9;
     }
-    if (currentHash==0xD49F9B0955C367DE) { ++groundSpawns; result[0]=9; }
+    if (currentHash==0xD49F9B0955C367DE) { spawnedModel=static_cast<Hash>(args.at(1)); ++groundSpawns; result[0]=9; } // CREATE_PED
     if (currentHash==0xA33CDCCDA663159E) result[0]=mission;
     if (currentHash==0x991251AFC3981F84) result[0]=cutsceneActive;
     if (currentHash==0x06843DA7060A026B) ++teleports;
@@ -140,14 +140,16 @@ int main(int argc,char** argv) {
     assert(speedHistory.size()==181 && speedHistory.front().at==3000);
     recordSpeed(190000,10,true); assert(speedHistory.size()==1);
     speedHistory.clear();
-    // No HTTP worker or model response is needed to spawn in the player's car.
-    spawnCompanion(1); assert(companion==9 && vehicleSpawns==1 && selectedSeat==0 && groundSpawns==0);
+    // No HTTP worker or model response is needed to spawn beside the player.
+    // Spawn always lands on foot — never auto-boards the player's vehicle.
+    vehicleSpawns=0; groundSpawns=0;
+    spawnCompanion(1); assert(companion==9 && vehicleSpawns==0 && groundSpawns==1);
     removeCompanion(); freeSeats=6;
-    spawnCompanion(1); assert(companion==9 && vehicleSpawns==2 && selectedSeat==1);
+    spawnCompanion(1); assert(companion==9 && vehicleSpawns==0 && groundSpawns==2);
     removeCompanion(); freeSeats=0;
-    auto fullCar=spawnCompanion(1); assert(fullCar.ok && companion==9 && groundSpawns==1 && vehicleSpawns==2);
+    auto fullCar=spawnCompanion(1); assert(fullCar.ok && companion==9 && groundSpawns==3 && vehicleSpawns==0);
     removeCompanion(); playerInVehicle=false;
-    spawnCompanion(1); assert(companion==9 && groundSpawns==2);
+    spawnCompanion(1); assert(companion==9 && groundSpawns==4);
     playerInVehicle=true; freeSeats=7;
     companion=9;
     execute({{"action","shoot"}},1); assert(shots==0);
