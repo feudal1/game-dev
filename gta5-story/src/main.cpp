@@ -66,6 +66,9 @@ struct CmdResult { bool ok=false; std::string detail; };
 static json lastActionResult = json::array(); // per-command results of the latest batch
 static int companionKills = 0;
 static std::vector<Ped> engagedPeds; // recent shoot targets scanned for deaths
+static Vehicle lastPlayerVehicle = 0;
+static bool vehicleTracked = false;
+static ULONGLONG lastVehicleEventAt = 0; // board_vehicle events debounced to 30s
 struct SpeedSample { ULONGLONG at; int kmh; bool inVehicle; };
 static std::deque<SpeedSample> speedHistory;
 static void recordSpeed(ULONGLONG now, int kmh, bool inVehicle) {
@@ -706,9 +709,21 @@ static void ScriptMain() {
         } else if (mode=="goto" && distance(q,destination)<2) mode="follow";
         else if (mode=="drive") driveStep(player,q);
         auto state=snapshot(player); int health=ENTITY::GET_ENTITY_HEALTH(player);
+        auto pvNow=PED::GET_VEHICLE_PED_IS_IN(player,false);
+        bool boardEvent=false; std::string boardName;
+        if (!vehicleTracked) { lastPlayerVehicle=pvNow; vehicleTracked=true; }
+        else if (pvNow!=lastPlayerVehicle) {
+            lastPlayerVehicle=pvNow;
+            if (pvNow!=0 && GetTickCount64()-lastVehicleEventAt>=30000) {
+                lastVehicleEventAt=GetTickCount64(); boardEvent=true;
+                char* vn=VEHICLE::GET_DISPLAY_NAME_FROM_VEHICLE_MODEL(ENTITY::GET_ENTITY_MODEL(pvNow));
+                boardName=vn?vn:"";
+            }
+        }
         { std::lock_guard<std::mutex> guard(bridgeMutex);
           latestState=std::move(state); bridgeActive=true;
           if (lastHealth && lastHealth-health>=3) pendingEvents.push_back({{"type","damage"},{"who","you"},{"amount",lastHealth-health}});
+          if (boardEvent) { pendingEvents.push_back({{"type","board_vehicle"},{"who","you"},{"vehicle",boardName}}); log("Player boarded vehicle"); }
         }
         lastHealth=health;
     }

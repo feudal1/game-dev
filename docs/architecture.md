@@ -8,11 +8,12 @@
 
 响应 `{"say":"...","commands":[{"action":"follow"}]}`。
 支持 follow、goto{x,y,z}、wander、stop、enter_vehicle、exit_vehicle、anim{dict,name,duration}。
-FiveM 另支持 give_weapon（白名单枪械并立即手持，重复下发=补弹，车内可用）、shoot（持续射击模式，只打玩家/同伴交战敌对 ped，车内外都行）、shoot_ped（持续模式打 60m 内最近行人，玩家瞄准目标优先，不打玩家/动物/尸体，可能触发通缉）。开火中弹药耗尽自动补充。
-故事模式另支持 recall/teleport（瞬移到玩家身边，玩家在车内时坐进空座位）、drive{x,y,z}（找玩家附近空驾驶位的车开车到坐标）、shoot、shoot_ped、give_weapon、heal、climb。shoot 系列为持续模式：每秒重选目标续火，stop/follow/goto 等移动指令退出；车内用 TASK_VEHICLE_SHOOT_AT_PED 扫射。
-context.last_action 回报最近一次动作的 {action,ok,detail}（spawn 没座位、武器不在白名单、无目标等失败原因），供 AI 如实回复。
+FiveM 另支持 give_weapon（白名单枪械并立即手持，重复下发=补弹，车内可用）、shoot（持续射击模式，只打玩家/同伴交战敌对 ped，车内外都行）、shoot_ped（持续模式打 60m 内行人，玩家瞄准目标优先，不打玩家/动物/尸体，可能触发通缉）。开火中弹药耗尽自动补充；shoot 系列锁定最多 4 个目标一个个击杀，3 秒重扫补队列，可带 weapon 参数一步拿枪开枪。
+故事模式另支持 recall/teleport（瞬移到玩家身边，玩家在车内时坐进空座位）、drive{x,y,z}（找玩家附近空驾驶位的车开车到坐标）、shoot、shoot_ped、give_weapon、heal、climb。shoot 系列为持续模式：锁定多个目标轮流击杀，车内用 TASK_VEHICLE_SHOOT_AT_PED 扫射，stop/follow/goto 等移动指令退出。
+context.last_action 回报最近一批动作的数组 [{action,ok,detail}]（spawn 没座位、武器不在白名单、无目标等失败原因），供 AI 如实回复。
+状态含 ped.weapon/ped.shooting/ped.kills（同伴击杀计数）、you.vehicle/ped.vehicle{name,plate,seat} 与 context.same_vehicle（是否同车）。
 各端武器/射击等扩展能力以 context 里对应 *_help 字段为准，字段缺失时 AI 不得声称可用。
-事件包含 user_text{text}、damage{who,amount}、ped_down；手动输入由 game-buddy 汇入下一次心跳。
+事件包含 user_text{text}、damage{who,amount}、ped_down、board_vehicle{who,vehicle}（玩家上车/换车，游戏端 30 秒去抖）；手动输入由 game-buddy 汇入下一次心跳。
 截图、模型调用、字幕、日语 TTS、动态唤醒调度均由 game-buddy 处理。
 
 ## ScriptHookV 线程边界

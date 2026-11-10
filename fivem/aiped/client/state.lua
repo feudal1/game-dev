@@ -1,6 +1,8 @@
 -- 状态采集：组装上报给大脑的 JSON（不含动作，动作在 brain.lua / main.lua）
 local lastPlayerHealth = nil
 local lastPedHealth = nil
+local lastPlayerVehicle = nil
+local lastVehicleEventAt = 0
 
 local function zoneName(x, y, z)
     local ok, label = pcall(GetLabelText, GetNameOfZone(x, y, z))
@@ -118,6 +120,20 @@ function PollEvents()
         queueEvent({ type = 'damage', who = 'you', amount = lastPlayerHealth - ph })
     end
     lastPlayerHealth = ph
+
+    -- 玩家上车/换车 → board_vehicle 事件（30s 去抖，首次观测只记录不触发）
+    local pv = GetVehiclePedIsIn(p, false)
+    if lastPlayerVehicle == nil then
+        lastPlayerVehicle = pv
+    elseif pv ~= lastPlayerVehicle then
+        lastPlayerVehicle = pv
+        if pv ~= 0 and GetGameTimer() - lastVehicleEventAt >= 30000 then
+            lastVehicleEventAt = GetGameTimer()
+            local ok, name = pcall(GetLabelText, GetDisplayNameFromVehicleModel(GetEntityModel(pv)))
+            queueEvent({ type = 'board_vehicle', who = 'you',
+                         vehicle = (ok and name and name ~= 'NULL') and name or '载具' })
+        end
+    end
 
     if ped and DoesEntityExist(ped) then
         local qh = GetEntityHealth(ped)
