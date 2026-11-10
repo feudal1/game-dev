@@ -7,6 +7,10 @@
 --
 -- Thread rule (same as ScriptHookV): UObject access only via ExecuteInGameThread
 -- or UFunction hooks; the LoopAsync loops do file I/O and plain tables only.
+--
+-- Discovery is fully runtime-driven (no F9 needed): the companion is spawned by
+-- the game's own AAISpawner cloned from a live enemy's class, then flipped to an
+-- ally with UAIFightingComponent:BPF_SwitchToFriendly.
 
 local TAG = "[GameBuddySifu] "
 local RUNTIME_DIR = (os.getenv("TEMP") or ".") .. "\\GameBuddySifu"
@@ -14,26 +18,32 @@ local STATE_FILE = RUNTIME_DIR .. "\\state.json"
 local STATE_TMP = RUNTIME_DIR .. "\\state.json.tmp"
 local CMD_FILE = RUNTIME_DIR .. "\\commands.lua"
 
--- ===== TODO(Sifu): discover real names in-game (press F9, read UE4SS log) =====
--- The sifu-modding project (github.com/sifu-modding/sifu-modding-project) ships
--- UE4SS-generated C++ headers; names there are the same class names usable here.
-local PLAYER_CLASS = "BP_PlayerCharacter_C"        -- TODO: real player pawn class name
-local COMPANION_ASSET = ""                          -- TODO: '/Game/...' enemy AI blueprint asset
-local AI_BEHAVIOR_TAG = ""                          -- TODO: faction/team flip call or property
-local HEALTH_PROP = "Health"                        -- TODO: real health property/component
+local CLS_FIGHTING_CHAR = "FightingCharacter"   -- AFightingCharacter (Source/Sifu)
+local CLS_AI_SPAWNER = "/Script/Sifu.AISpawner" -- AAISpawner, game-native spawner
+local CLS_FIGHTING_COMP = "AIFightingComponent" -- UAIFightingComponent
+local CLS_STATS_COMP = "StatsComponent"         -- UStatsComponent
+local ENUM_STAT = "/Script/Sifu.ECharacterStat"
+local ENUM_BEHAVIOR = "/Script/Sifu.EGlobalBehaviors"
+local ENUM_FACTION = "/Script/Sifu.EFactionsEnums"
 
 local playerPawn = nil      -- UObject, game thread only
 local companion = nil       -- UObject, game thread only
-local companionDead = false
+local companionSpawner = nil
+local enemyTemplateClass = nil -- UClass captured from a live enemy
+local statHealthIndex = nil    -- ECharacterStat value whose name contains Health
+local statProbeLast = {}       -- per-index last stat value, self-calibrating health idx
+local behaviorCombat = nil     -- EGlobalBehaviors value for combat/fight
+local factionAlly = nil        -- EFactionsEnums value for player/ally faction
 local mode = "follow"       -- follow | goto | stop | attack
 local gotoTarget = nil
-local attackTarget = nil
 local lastPlayerHealth = nil
 local lastPedHealth = nil
 local lastActionResult = {} -- plain table, mirrors context.last_action
 local pendingEvents = {}    -- plain table queue
 local pendingCommands = {}  -- plain table queue, drained on game thread
 local latestState = nil     -- plain table, serialized by async writer
+local moveReissueAt = 0     -- throttle MoveToActor/MoveToLocation calls
+local tickCount = 0
 
 -- ---------- tiny JSON encoder (strings/numbers/bools/tables; no cycles) ----------
 local function encode(v, out)
@@ -87,7 +97,80 @@ local function readCommandFile()
     return cmds
 end
 
--- ---------- game-thread helpers (UObject access below this line) ----------
+-- ---------- runtime discovery helpers (game thread only) ----------
+
+local function enumValueByName(enumPath, fragments)
+    -- Resolve an enum integer by display-name fragment, e.g. "Health" in
+    -- ECharacterStat. ForEachName callback arg order differs across UE4SS
+    -- builds, so detect which arg is the string.
+    local e = StaticFindObject(enumPath)
+    if not e then return nil end
+    local found = nil
+    local ok = pcall(function()
+        e:ForEachName(function(a, b)
+            local name, value = a, b
+            if type(a) == "number" then name, value = b, a end
+            name = tostring(name)
+            for _, frag in ipairs(fragments) do
+                if name:find(frag, 1, true) then
+                    found = tonumber(value) or value
+                end
+            end
+        end)
+    end)
+    if not ok then print(TAG .. "enum scan failed: " .. enumPath .. "\n") end
+    return found
+end
+
+local function findComponent(owner, classShortName)
+    -- Components have no class-name wildcarding, so match by GetOwner.
+    for _, c in pairs(FindAllOf(classShortName) or {}) do
+        if c:IsValid() then
+            local ok, o = pcall(function() return c:GetOwner() end)
+            if ok and o == owner then return c end
+        end
+    end
+    return nil
+end
+
+local function isFightingChar(o)
+    local ok, r = pcall(function() return o:IsA(CLS_FIGHTING_CHAR) or o:IsA("/Script/Sifu.FightingCharacter") end)
+    return ok and r
+end
+
+local function findPlayer()
+    local found = nil
+    ForEachUObject(function(o)
+        if found then return end
+        local ok, isp = pcall(function() return o:IsPlayerControlled() end)
+        if ok and isp and o:IsValid() then found = o end
+    end)
+    if found then return found end
+    local pc = FindFirstOf("PlayerController")
+    if pc and pc:IsValid() and pc.Pawn and pc.Pawn:IsValid() then return pc.Pawn end
+    return nil
+end
+
+local function eachEnemy(fn)
+    ForEachUObject(function(o)
+        if not o:IsValid() then return end
+        if o == playerPawn or o == companion then return end
+        local ok, isChar = pcall(function()
+            return (o:IsA("Character") or o:IsA("/Script/Engine.Character") or isFightingChar(o))
+                and not o:IsPlayerControlled()
+        end)
+        if ok and isChar then fn(o) end
+    end)
+end
+
+local function findLiveSpawner()
+    for _, s in pairs(FindAllOf("AISpawner") or {}) do
+        if s:IsValid() then return s end
+    end
+    return nil
+end
+
+-- ---------- state readers ----------
 
 local function pos(actor)
     if not actor or not actor:IsValid() then return nil end
@@ -96,87 +179,202 @@ local function pos(actor)
     return { x = math.floor(v.X + 0.5), y = math.floor(v.Y + 0.5), z = math.floor(v.Z + 0.5) }
 end
 
-local function healthOf(actor)
-    if not actor or not actor:IsValid() then return nil end
-    local ok, v = pcall(function() return actor[HEALTH_PROP] end)
+local function statIndex(actor, idx)
+    local stats = findComponent(actor, CLS_STATS_COMP)
+    if not stats then return nil end
+    local ok, v = pcall(function() return stats:BPF_GetStat(idx) end)
     if ok and type(v) == "number" then return math.floor(v + 0.5) end
-    return nil -- TODO: read real health component once HEALTH_PROP is known
-end
-
-local function findPlayer()
-    local pawns = FindAllOf("Character") or FindAllOf("Pawn")
-    if pawns then
-        for _, p in pairs(pawns) do
-            if p:IsValid() and p:IsPlayerControlled() then return p end
-        end
-    end
-    local pc = FindFirstOf("PlayerController")
-    if pc and pc:IsValid() and pc.Pawn and pc.Pawn:IsValid() then return pc.Pawn end
     return nil
 end
 
+local function healthOf(actor)
+    if not actor or not actor:IsValid() then return nil end
+    if statHealthIndex then
+        return statIndex(actor, statHealthIndex)
+    end
+    return nil
+end
+
+local function probeStats(actor)
+    -- Scan ECharacterStat indices; if statHealthIndex is still unknown, lock
+    -- onto the first index whose value *drops* over time (damage
+    -- self-identifies the health stat).
+    if statHealthIndex then return end
+    local stats = findComponent(actor, CLS_STATS_COMP)
+    if not stats then return end
+    for i = 0, 15 do
+        local ok, v = pcall(function() return stats:BPF_GetStat(i) end)
+        if ok and type(v) == "number" then
+            v = math.floor(v + 0.5)
+            local prev = statProbeLast[i]
+            if prev and prev - v >= 1 then
+                statHealthIndex = i
+                print(TAG .. "health stat locked: ECharacterStat index " .. i .. "\n")
+            end
+            statProbeLast[i] = v
+        end
+    end
+end
+
+-- ---------- companion lifecycle ----------
+
+local function captureTemplates()
+    -- Grab a live enemy's class as the spawn template + copy faction/spawner
+    -- defaults from a live AISpawner.
+    if not enemyTemplateClass then
+        eachEnemy(function(o)
+            if not enemyTemplateClass then enemyTemplateClass = o:GetClass() end
+        end)
+    end
+    local spawner = findLiveSpawner()
+    if spawner then
+        pcall(function()
+            if not enemyTemplateClass and spawner.m_SpawningClass then
+                enemyTemplateClass = spawner.m_SpawningClass
+            end
+        end)
+        pcall(function()
+            if factionAlly == nil and playerPawn and playerPawn.m_eFaction ~= nil then
+                factionAlly = playerPawn.m_eFaction
+            end
+        end)
+    end
+    if statHealthIndex == nil then
+        statHealthIndex = enumValueByName(ENUM_STAT, { "Health", "Life", "HP" })
+    end
+    if behaviorCombat == nil then
+        behaviorCombat = enumValueByName(ENUM_BEHAVIOR, { "Combat", "Fight", "Attack" }) or 0
+    end
+    if factionAlly == nil then
+        factionAlly = enumValueByName(ENUM_FACTION, { "Ally", "Player", "Friendly" })
+    end
+end
+
+local function flipToAlly(pawn)
+    local comp = findComponent(pawn, CLS_FIGHTING_COMP)
+    if comp then
+        local ok, err = pcall(function() comp:BPF_SwitchToFriendly(false) end)
+        print(TAG .. "BPF_SwitchToFriendly ok=" .. tostring(ok) .. " " .. tostring(err) .. "\n")
+        return ok
+    end
+    print(TAG .. "no fighting component on companion yet\n")
+    return false
+end
+
 local function spawnCompanion()
-    -- TODO: pick a real enemy AI class asset (F9 dump lists live instances).
-    -- Friendly faction: flip team/attitude after spawn (AI_BEHAVIOR_TAG) or the
-    -- companion will aggro the player. Until class+team are known this refuses.
-    if COMPANION_ASSET == "" then
-        lastActionResult[#lastActionResult + 1] =
-            { action = "spawn", ok = false, detail = "companion asset not configured" }
+    captureTemplates()
+    if not (playerPawn and playerPawn:IsValid()) then
+        lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = false, detail = "no player pawn" }
+        return
+    end
+    if not enemyTemplateClass then
+        lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = false, detail = "no enemy alive to clone class from" }
         return
     end
     local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
-    local world = playerPawn and playerPawn:GetWorld()
-    local cls = LoadAsset(COMPANION_ASSET)
-    if not (gs and world and cls and playerPawn) then
-        lastActionResult[#lastActionResult + 1] =
-            { action = "spawn", ok = false, detail = "missing world/class" }
-        return
-    end
+    local world = playerPawn:GetWorld()
     local p = playerPawn:K2_GetActorLocation()
     local transform = {
         Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
         Translation = { X = p.X + 150.0, Y = p.Y, Z = p.Z },
         Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
     }
+    -- Path 1: the game's own AAISpawner (correct brain init via AiSpawned hook).
+    local spawnerCls = StaticFindObject(CLS_AI_SPAWNER)
+    if gs and world and spawnerCls then
+        local ok, spawner = pcall(function()
+            local s = gs:BeginDeferredActorSpawnFromClass(world, spawnerCls, transform, 1, nil)
+            if s then gs:FinishSpawningActor(s, transform) end
+            return s
+        end)
+        if ok and spawner and spawner:IsValid() then
+            companionSpawner = spawner
+            pcall(function() spawner.m_SpawningClass = enemyTemplateClass end)
+            if factionAlly ~= nil then pcall(function() spawner.m_eFaction = factionAlly end) end
+            pcall(function() spawner:BPF_WantsSpawn() end)
+            lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = true, detail = "spawner queued" }
+            print(TAG .. "AISpawner queued, waiting for pawn\n")
+            return
+        end
+    end
+    -- Path 2: deferred spawn of the enemy class itself + default controller.
     local ok, actor = pcall(function()
-        -- BeginDeferredActorSpawnFromClass(WorldContext, Class, Transform, ESpawnActorCollisionHandlingMethod, Owner)
-        local a = gs:BeginDeferredActorSpawnFromClass(world, cls, transform, 1, nil)
+        local a = gs:BeginDeferredActorSpawnFromClass(world, enemyTemplateClass, transform, 1, nil)
         if a then gs:FinishSpawningActor(a, transform) end
         return a
     end)
     if ok and actor and actor:IsValid() then
+        pcall(function() actor:SpawnDefaultController() end)
         companion = actor
-        companionDead = false
+        flipToAlly(companion)
         pendingEvents[#pendingEvents + 1] = { type = "spawned" }
-        print(TAG .. "companion spawned: " .. actor:GetFullName() .. "\n")
+        lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = true, detail = "direct spawn" }
+        print(TAG .. "companion spawned: " .. companion:GetFullName() .. "\n")
     else
-        lastActionResult[#lastActionResult + 1] =
-            { action = "spawn", ok = false, detail = "spawn call failed" }
+        lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = false, detail = "spawn call failed" }
+    end
+end
+
+local function pollSpawner()
+    -- A queued AAISpawner produces the pawn asynchronously; pick it up.
+    if companion or not (companionSpawner and companionSpawner:IsValid()) then return end
+    local ok, pawn = pcall(function() return companionSpawner:BPF_GetSpawnedAI() end)
+    if ok and pawn and pawn:IsValid() then
+        companion = pawn
+        flipToAlly(companion)
+        pendingEvents[#pendingEvents + 1] = { type = "spawned" }
+        print(TAG .. "companion picked from spawner: " .. pawn:GetFullName() .. "\n")
     end
 end
 
 local function despawnCompanion()
     if companion and companion:IsValid() then
+        local comp = findComponent(companion, CLS_FIGHTING_COMP)
+        if comp then pcall(function() comp:BPF_UnspawnCarriedProps() end) end
         pcall(function() companion:K2_DestroyActor() end)
     end
-    companion = nil
+    if companionSpawner and companionSpawner:IsValid() then
+        pcall(function() companionSpawner:BPF_UnSpawnAIDelayed() end)
+        pcall(function() companionSpawner:K2_DestroyActor() end)
+    end
+    companion, companionSpawner = nil, nil
     mode = "follow"
     pendingEvents[#pendingEvents + 1] = { type = "despawned" }
+end
+
+-- ---------- commands ----------
+
+local function nearestEnemy(maxDist)
+    local best, bestD = nil, maxDist or math.huge
+    if not playerPawn then return nil end
+    local p = pos(playerPawn)
+    eachEnemy(function(o)
+        local q = pos(o)
+        if not q then return end
+        local h = healthOf(o)
+        if h ~= nil and h <= 0 then return end
+        local dx, dy, dz = q.x - p.x, q.y - p.y, q.z - p.z
+        local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if d < bestD then best, bestD = o, d end
+    end)
+    return best, bestD
 end
 
 local handlers = {}
 function handlers.follow() mode = "follow" return { ok = true } end
 function handlers.stop() mode = "stop" return { ok = true } end
 function handlers.despawn() despawnCompanion() return { ok = true } end
-function handlers.spawn() spawnCompanion() return { ok = companion ~= nil } end
-function handlers.recall(c)
-    if not (companion and companion:IsValid() and playerPawn) then
-        return { ok = false, detail = "no companion" }
+function handlers.dismiss() despawnCompanion() return { ok = true } end
+function handlers.spawn() spawnCompanion() return { ok = true } end
+function handlers.recall()
+    if companion and companion:IsValid() and playerPawn then
+        local p = playerPawn:K2_GetActorLocation()
+        pcall(function() companion:K2_SetActorLocation({ X = p.X + 120.0, Y = p.Y, Z = p.Z }, false, nil, false) end)
+        mode = "follow"
+        return { ok = true }
     end
-    local p = playerPawn:K2_GetActorLocation()
-    pcall(function() companion:K2_SetActorLocation({ X = p.X + 120.0, Y = p.Y, Z = p.Z }, false, nil, false) end)
-    mode = "follow"
-    return { ok = true }
+    spawnCompanion()
+    return { ok = companion ~= nil or companionSpawner ~= nil, detail = companion and "spawned" or "queued" }
 end
 handlers.teleport = handlers.recall
 function handlers.go(c)
@@ -187,13 +385,27 @@ function handlers.go(c)
 end
 handlers["goto"] = handlers.go
 function handlers.attack(c)
-    -- TODO: point companion AI at c.target / nearest hostile once AI class known
-    mode = "attack"
-    return { ok = false, detail = "attack not wired yet (TODO)" }
+    local target, dist = nearestEnemy(c.max_dist or 30000)
+    if not target then return { ok = false, detail = "no hostile in range" } end
+    local comp = companion and findComponent(companion, CLS_FIGHTING_COMP)
+    if comp then
+        local ok = pcall(function() comp:BPF_ForceEnemy(target, behaviorCombat or 0) end)
+        if ok then mode = "attack" return { ok = true, detail = "target locked at " .. math.floor(dist) .. "cm" } end
+    end
+    return { ok = false, detail = "no fighting component" }
 end
 function handlers.anim(c)
-    -- TODO: resolve anim asset by name + play montage on companion
-    return { ok = false, detail = "anim not wired yet (TODO)" }
+    return { ok = false, detail = "anim not wired yet (need montage/sequence asset names)" }
+end
+function handlers.heal(c)
+    -- Restore companion health via StatsComponent BPF_SetStat (same enum as read).
+    if not (companion and companion:IsValid() and statHealthIndex) then
+        return { ok = false, detail = "no companion or health stat unknown" }
+    end
+    local stats = findComponent(companion, CLS_STATS_COMP)
+    local amount = tonumber(c.amount) or 100
+    local ok = pcall(function() stats:BPF_SetStat(statHealthIndex, amount) end)
+    return { ok = ok }
 end
 
 local function applyCommand(c)
@@ -206,19 +418,32 @@ local function applyCommand(c)
 end
 
 local function followStep()
-    -- Keep companion near player. Prefer AIController:MoveToActor when the
-    -- spawned pawn has one; teleport-catchup past 25m as a floor.
+    -- Re-issue AIController move orders on a slow cadence; the fighting brain
+    -- keeps combat decisions, we just steer where it stands.
     if not (companion and companion:IsValid() and playerPawn) then return end
-    if mode ~= "follow" then return end
     local p = playerPawn:K2_GetActorLocation()
     local q = companion:K2_GetActorLocation()
     local dx, dy = p.X - q.X, p.Y - q.Y
     local dist = math.sqrt(dx * dx + dy * dy)
-    local ctrl = companion.Controller
-    if ctrl and ctrl:IsValid() and dist > 300 then
-        pcall(function() ctrl:MoveToActor(playerPawn, 150.0, false, true, true, nil, true) end)
-    elseif dist > 2500 then
+    if mode == "follow" and dist > 2500 then
         companion:K2_SetActorLocation({ X = p.X + 120.0, Y = p.Y, Z = p.Z }, false, nil, false)
+        return
+    end
+    if tickCount < moveReissueAt then return end
+    moveReissueAt = tickCount + 6 -- ~1.5s at 250ms ticks
+    local ctrl = companion.Controller
+    if not (ctrl and ctrl:IsValid()) then return end
+    if mode == "stop" then
+        pcall(function() ctrl:StopMovement() end)
+    elseif mode == "follow" and dist > 300 then
+        pcall(function() ctrl:MoveToActor(playerPawn, 150.0, true, true, false, nil, true) end)
+    elseif mode == "goto" and gotoTarget then
+        local gd = math.sqrt((gotoTarget.X - q.X) ^ 2 + (gotoTarget.Y - q.Y) ^ 2)
+        if gd < 250 then
+            mode = "follow"
+        else
+            pcall(function() ctrl:MoveToLocation(gotoTarget, 150.0, true, true, true, false, nil, true) end)
+        end
     end
 end
 
@@ -227,7 +452,7 @@ local function buildState()
         you = { health = healthOf(playerPawn), pos = pos(playerPawn) },
         context = {
             source = "sifu",
-            sifu_help = "follow/goto{x,y,z}/stop/recall(spawn missing)/despawn; attack/anim stubbed",
+            sifu_help = "follow/goto{x,y,z}/stop/recall/teleport(spawn missing)/despawn/attack{max_dist?}/heal{amount?}; anim stubbed",
         },
     }
     if companion and companion:IsValid() then
@@ -245,24 +470,29 @@ local function buildState()
 end
 
 local function gameTick()
+    tickCount = tickCount + 1
     if not playerPawn or not playerPawn:IsValid() then
         playerPawn = findPlayer()
         if not playerPawn then return end
         print(TAG .. "player pawn: " .. playerPawn:GetFullName() .. "\n")
+        captureTemplates()
+        print(TAG .. "enemy template: " .. tostring(enemyTemplateClass and enemyTemplateClass:GetFullName()) ..
+            " healthIdx=" .. tostring(statHealthIndex) ..
+            " combatBehavior=" .. tostring(behaviorCombat) ..
+            " allyFaction=" .. tostring(factionAlly) .. "\n")
     end
-    if companion and (not companion:IsValid()) then
-        if not companionDead then
-            pendingEvents[#pendingEvents + 1] = { type = "ped_down" }
-        end
+    if companion and not companion:IsValid() then
         companion = nil
-        companionDead = false
+        pendingEvents[#pendingEvents + 1] = { type = "ped_down" }
     end
+    pollSpawner()
     if #pendingCommands > 0 then
         for _, c in ipairs(pendingCommands) do
             lastActionResult[#lastActionResult + 1] = applyCommand(c)
         end
         pendingCommands = {}
     end
+    probeStats(playerPawn)
     local hp = healthOf(playerPawn)
     if hp and lastPlayerHealth and lastPlayerHealth - hp >= 3 then
         pendingEvents[#pendingEvents + 1] = { type = "damage", who = "you", amount = lastPlayerHealth - hp }
@@ -277,17 +507,15 @@ local function gameTick()
     latestState = buildState()
 end
 
--- F9: dump every pawn/character class name into UE4SS log — use this to fill
--- PLAYER_CLASS / COMPANION_ASSET. F10: spawn/recall. F11: despawn.
+-- Keybinds: F9 dumps fighting chars/spawners/stats into the UE4SS log
+-- (debug only, not needed for normal use). F10 spawn/recall, F11 despawn.
 local VK_F9, VK_F10, VK_F11 = 0x78, 0x79, 0x7A
 RegisterKeyBind(VK_F9, function()
     ExecuteInGameThread(function()
-        print(TAG .. "---- pawn dump ----\n")
-        for _, cls in ipairs({ "Character", "Pawn", "Controller", "AIController" }) do
-            for _, o in pairs(FindAllOf(cls) or {}) do
-                if o:IsValid() then print(TAG .. cls .. ": " .. o:GetFullName() .. "\n") end
-            end
-        end
+        print(TAG .. "---- dump ----\n")
+        eachEnemy(function(o) print(TAG .. "enemy: " .. o:GetFullName() .. "\n") end)
+        local s = findLiveSpawner()
+        if s then print(TAG .. "spawner: " .. s:GetFullName() .. "\n") end
     end)
 end)
 RegisterKeyBind(VK_F10, function()
