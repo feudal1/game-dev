@@ -34,6 +34,10 @@ local statHealthIndex = nil    -- ECharacterStat value whose name contains Healt
 local statProbeLast = {}       -- per-index last stat value, self-calibrating health idx
 local behaviorCombat = nil     -- EGlobalBehaviors value for combat/fight
 local factionAlly = nil        -- EFactionsEnums value for player/ally faction
+local enabled = true        -- F11 toggles; off = despawn + no auto-spawn
+local autoSpawnAt = nil     -- tick when auto-spawn is due (nil = not scheduled)
+local AUTO_SPAWN_DELAY = 20 -- ~5s after player found, at 250ms ticks
+local RESPAWN_DELAY = 32    -- ~8s after companion lost
 local mode = "follow"       -- follow | goto | stop | attack
 local gotoTarget = nil
 local lastPlayerHealth = nil
@@ -261,14 +265,19 @@ local function flipToAlly(pawn)
     return false
 end
 
-local function spawnCompanion()
+local function spawnCompanion(quiet)
     captureTemplates()
+    local function fail(detail)
+        if not quiet then
+            lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = false, detail = detail }
+        end
+    end
     if not (playerPawn and playerPawn:IsValid()) then
-        lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = false, detail = "no player pawn" }
+        fail("no player pawn")
         return
     end
     if not enemyTemplateClass then
-        lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = false, detail = "no enemy alive to clone class from" }
+        fail("no enemy alive to clone class from")
         return
     end
     local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
@@ -292,7 +301,9 @@ local function spawnCompanion()
             pcall(function() spawner.m_SpawningClass = enemyTemplateClass end)
             if factionAlly ~= nil then pcall(function() spawner.m_eFaction = factionAlly end) end
             pcall(function() spawner:BPF_WantsSpawn() end)
-            lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = true, detail = "spawner queued" }
+            if not quiet then
+                lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = true, detail = "spawner queued" }
+            end
             print(TAG .. "AISpawner queued, waiting for pawn\n")
             return
         end
@@ -308,10 +319,12 @@ local function spawnCompanion()
         companion = actor
         flipToAlly(companion)
         pendingEvents[#pendingEvents + 1] = { type = "spawned" }
-        lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = true, detail = "direct spawn" }
+        if not quiet then
+            lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = true, detail = "direct spawn" }
+        end
         print(TAG .. "companion spawned: " .. companion:GetFullName() .. "\n")
     else
-        lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = false, detail = "spawn call failed" }
+        fail("spawn call failed")
     end
 end
 
@@ -363,10 +376,11 @@ end
 local handlers = {}
 function handlers.follow() mode = "follow" return { ok = true } end
 function handlers.stop() mode = "stop" return { ok = true } end
-function handlers.despawn() despawnCompanion() return { ok = true } end
-function handlers.dismiss() despawnCompanion() return { ok = true } end
-function handlers.spawn() spawnCompanion() return { ok = true } end
+function handlers.despawn() enabled = false despawnCompanion() return { ok = true } end
+function handlers.dismiss() enabled = false despawnCompanion() return { ok = true } end
+function handlers.spawn() enabled = true spawnCompanion() return { ok = true } end
 function handlers.recall()
+    enabled = true
     if companion and companion:IsValid() and playerPawn then
         local p = playerPawn:K2_GetActorLocation()
         pcall(function() companion:K2_SetActorLocation({ X = p.X + 120.0, Y = p.Y, Z = p.Z }, false, nil, false) end)
@@ -484,8 +498,20 @@ local function gameTick()
     if companion and not companion:IsValid() then
         companion = nil
         pendingEvents[#pendingEvents + 1] = { type = "ped_down" }
+        if enabled then autoSpawnAt = tickCount + RESPAWN_DELAY end
     end
     pollSpawner()
+    -- Auto-summon: a few seconds after the player pawn appears, and again after
+    -- the companion is lost (same behavior as the GTA bridge). F11/commands
+    -- turn it off via `enabled`.
+    if enabled and not companion and not companionSpawner then
+        if not autoSpawnAt then autoSpawnAt = tickCount + AUTO_SPAWN_DELAY end
+        if tickCount >= autoSpawnAt then
+            autoSpawnAt = nil
+            spawnCompanion(true)
+        end
+    end
+    if companion then autoSpawnAt = nil end
     if #pendingCommands > 0 then
         for _, c in ipairs(pendingCommands) do
             lastActionResult[#lastActionResult + 1] = applyCommand(c)
@@ -520,11 +546,16 @@ RegisterKeyBind(VK_F9, function()
 end)
 RegisterKeyBind(VK_F10, function()
     ExecuteInGameThread(function()
-        if companion and companion:IsValid() then handlers.recall({}) else spawnCompanion() end
+        if companion and companion:IsValid() then handlers.recall({})
+        else enabled = true spawnCompanion() end
     end)
 end)
 RegisterKeyBind(VK_F11, function()
-    ExecuteInGameThread(despawnCompanion)
+    ExecuteInGameThread(function()
+        enabled = not enabled
+        if not enabled then despawnCompanion() else autoSpawnAt = tickCount + AUTO_SPAWN_DELAY end
+        print(TAG .. (enabled and "enabled" or "disabled") .. "\n")
+    end)
 end)
 
 -- Game-thread pump: applies queued commands + refreshes the plain-table state.
