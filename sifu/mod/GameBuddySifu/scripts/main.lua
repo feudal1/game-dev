@@ -528,49 +528,17 @@ local function spawnCompanion(quiet)
         Translation = { X = p.X + 150.0, Y = p.Y, Z = p.Z },
         Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
     }
-    -- Path 1: the game's own AAISpawner (correct brain init via AiSpawned hook).
-        if not spawnFnsLogged then
-        spawnFnsLogged = true
-        local g = gsObj or StaticFindObject("/Script/Engine.Default__GameplayStatics")
-        local w = playerPawn and playerPawn:IsValid() and playerPawn:GetWorld()
-        local function t(x) return x == nil and "nil" or type(x) end
-        log("spawn fns gs.BeginSpawning=" .. t(g and g.BeginSpawningActorFromClass)
-            .. " gs.BeginDeferred=" .. t(g and g.BeginDeferredActorSpawnFromClass)
-            .. " gs.FinishSpawning=" .. t(g and g.FinishSpawningActor)
-            .. " world.SpawnActor=" .. t(w and w.SpawnActor)
-            .. " gs.SpawnActor=" .. t(g and g.SpawnActor))
-    end
-    local spawnerCls = StaticFindObject(CLS_AI_SPAWNER)
-    if gs and world and spawnerCls then
-        local ok, spawner = pcall(function()
-            return world:SpawnActor(spawnerCls,
-                { X = p.X + 150.0, Y = p.Y, Z = p.Z },
-                { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 })
-        end)
-        log("spawn p1 ok=" .. tostring(ok) .. " spawner=" .. tostring(spawner))
-        -- Freshly spawned actors report IsValid()==false in this UE4SS build;
-        -- trust a non-nil UObject instead.
-        if ok and spawner then
-            companionSpawner = spawner
-            pcall(function() spawner.m_SpawningClass = enemyTemplateClass end)
-            if factionAlly ~= nil then pcall(function() spawner.m_eFaction = factionAlly end) end
-            pcall(function() spawner:BPF_WantsSpawn() end)
-            if not quiet then
-                lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = true, detail = "spawner queued" }
-            end
-            log("AISpawner queued, waiting for pawn")
-            return
-        end
-    end
-    -- Path 2: deferred spawn of the enemy class itself + default controller.
+    -- AAISpawner path removed: BPF_GetSpawnedAI deadlocks the game thread in
+    -- this UE4SS build. Direct spawn + SpawnDefaultController instead.
     local ok, actor = pcall(function()
         return world:SpawnActor(enemyTemplateClass,
             { X = p.X + 150.0, Y = p.Y, Z = p.Z },
             { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 })
     end)
-    log("spawn p2 ok=" .. tostring(ok) .. " actor=" .. tostring(actor))
+    log("spawn direct ok=" .. tostring(ok) .. " actor=" .. tostring(actor))
     if ok and actor then
-        pcall(function() actor:SpawnDefaultController() end)
+        local okC, errC = pcall(function() actor:SpawnDefaultController() end)
+        log("SpawnDefaultController ok=" .. tostring(okC) .. " " .. tostring(errC))
         companion = actor
         flipToAlly(companion)
         applyMesh(companion)
@@ -581,23 +549,6 @@ local function spawnCompanion(quiet)
         log("companion spawned: " .. sName(companion))
     else
         fail("spawn call failed")
-    end
-end
-
-local spawnPollLogged = false
-local nextSpawnPollAt = 0
-local function pollSpawner()
-    if companion or not companionSpawner then return end
-    if tickCount < nextSpawnPollAt then return end -- ~2s cadence; BPF may be expensive
-    nextSpawnPollAt = tickCount + 16
-    if not spawnPollLogged then spawnPollLogged = true log("polling BPF_GetSpawnedAI") end
-    local ok, pawn = pcall(function() return companionSpawner:BPF_GetSpawnedAI() end)
-    if ok and pawn then
-        companion = pawn
-        flipToAlly(companion)
-        applyMesh(companion)
-        pendingEvents[#pendingEvents + 1] = { type = "spawned" }
-        log("companion picked from spawner: " .. sName(pawn))
     end
 end
 
@@ -898,7 +849,6 @@ local function gameTick()
             if enabled then autoSpawnAt = tickCount + RESPAWN_DELAY end
         end
     end
-    pollSpawner()
     if enabled and not companion and not companionSpawner then
         if not autoSpawnAt then autoSpawnAt = tickCount + AUTO_SPAWN_DELAY end
         if tickCount >= autoSpawnAt then
