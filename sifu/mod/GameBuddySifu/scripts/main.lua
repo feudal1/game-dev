@@ -60,12 +60,10 @@ local lastAimPoint = nil       -- FVector table, for logging/shoot origin check
 local lastAimTarget = nil      -- AActor under the dot right now
 local aimLogged = false
 local drawLogged = false
-local rtMethod = nil           -- which gamepad poll form the engine accepts
-local rtCooldown = 0           -- autofire gate while RT held
-local rtLogged = false
-local enabled = true
+local rtLogged = falselocal enabled = true
 local autoSpawnAt = nil
 local settleAt = nil          -- post-pawn quiet period (no scans/loads while level streams)
+local initStage = 0           -- staged post-settle init (one risky call per tick)
 local templatesCaptured = false
 local mode = "follow"       -- follow | goto | stop | attack
 local gotoTarget = nil
@@ -726,53 +724,7 @@ local function shootStep()
     log("shot " .. tostring(lastAimTarget and sName(lastAimTarget)) .. " ok=" .. tostring(ok) .. " " .. tostring(err))
 end
 
--- ---------- gamepad RT -> fire (autofire while held) ----------
-
-local function playerController()
-    local pc = FindFirstOf("PlayerController") or FindFirstOf("SCPlayerController")
-    return (pc and pc:IsValid()) and pc or nil
-end
-
-local function rtDown()
-    -- UE has no FKey constructor in this Lua API; try the marshalling forms
-    -- until one stops erroring, then stick with it (logged once).
-    local pc = playerController()
-    if not pc then return false end
-    local probes = {
-        function() return pc:IsInputKeyDown("Gamepad_RightTrigger") end,
-        function() return pc:IsInputKeyDown({ KeyName = "Gamepad_RightTrigger" }) end,
-        function()
-            local v = pc:GetInputAnalogKeyState("Gamepad_RightTriggerAxis")
-            return type(v) == "number" and v > 0.4
-        end,
-        function()
-            local v = pc:GetInputAnalogKeyState({ KeyName = "Gamepad_RightTriggerAxis" })
-            return type(v) == "number" and v > 0.4
-        end,
-    }
-    for i, f in ipairs(probes) do
-        local ok, v = pcall(f)
-        if ok then
-            if not rtMethod then
-                rtMethod = i
-                log("gamepad poll method " .. i)
-            end
-            if i == rtMethod and v then return true end
-        end
-    end
-    return false
-end
-
-local function gamepadFireStep()
-    if not rtDown() then return end
-    if tickCount < rtCooldown then return end
-    rtCooldown = tickCount + 5 -- ~600ms autofire at ~120ms ticks
-    if not rtLogged then
-        rtLogged = true
-        log("RT press detected (method " .. tostring(rtMethod) .. ")")
-    end
-    shootStep()
-end
+-- ---------- fire key: G / mouse XButton1 -> hitscan (RT dropped per user) ----------
 
 -- ---------- state / tick ----------
 
@@ -825,13 +777,31 @@ local function gameTick()
         end
         settleAt = nil
     end
-    if not templatesCaptured then
-        templatesCaptured = true
-        captureTemplates()
-        log("enemy template: " .. tostring(enemyTemplateClass and sName(enemyTemplateClass)) ..
-            " healthIdx=" .. tostring(statHealthIndex) ..
-            " combatBehavior=" .. tostring(behaviorCombat) ..
-            " allyFaction=" .. tostring(factionAlly))
+    -- Staged post-settle init: ONE risky call family per tick, each bracketed
+    -- by log lines — a freeze names its culprit as the last "initN begin".
+    initStage = initStage + 1
+    if initStage < 5 then
+        if initStage == 1 then
+            log("init1 captureTemplates")
+            captureTemplates()
+            log("init1 done template=" .. tostring(enemyTemplateClass and sName(enemyTemplateClass)) ..
+                " allyFaction=" .. tostring(factionAlly))
+        elseif initStage == 2 then
+            log("init2 probeStats")
+            probeStats(playerPawn)
+            log("init2 done healthIdx=" .. tostring(statHealthIndex) ..
+                " combatBehavior=" .. tostring(behaviorCombat))
+        elseif initStage == 3 then
+            log("init3 gun prop")
+            ensureGunProp()
+            log("init3 done")
+        elseif initStage == 4 then
+            log("init4 healthOf")
+            healthOf(playerPawn)
+            log("init4 done")
+        end
+        latestState = { context = { source = "sifu", debug = debugInfo } }
+        return
     end
     if companion and not companion:IsValid() then
         companion = nil
@@ -871,7 +841,6 @@ local function gameTick()
     lastPedHealth = chp or lastPedHealth
     followStep()
     aimStep()
-    gamepadFireStep()
     debugInfo.template = enemyTemplateClass and true or false
     debugInfo.spawnerQueued = companionSpawner ~= nil
     debugInfo.companion = companion and sName(companion) or false
