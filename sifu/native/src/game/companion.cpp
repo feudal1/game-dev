@@ -45,6 +45,8 @@ const char* ModeName(Mode m) {
 }
 
 ue::UObject* g_companion = nullptr;
+ue::UObject* g_mesh_comp = nullptr;   // component we applied the male mesh to
+ue::UObject* g_male_mesh = nullptr;   // resolved SK_M_MainChar_01 asset
 ue::UObject* g_world = nullptr;
 unsigned long long g_world_frame = 0;
 bool g_spawn_attempted = false;
@@ -183,6 +185,8 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
             SC_LOG("companion: K2_GetComponentsByClass did not dispatch");
         }
         SC_LOG("companion: mesh swap done, %d components", swapped);
+        g_mesh_comp = mesh_comp;
+        g_male_mesh = male_mesh;
     } else {
         SC_LOG("companion: mesh swap skipped (asset=%p comp=%p)",
                static_cast<void*>(male_mesh), static_cast<void*>(mesh_comp));
@@ -409,6 +413,8 @@ void ApplyCommand(const bridge::Command& cmd, ue::UObject* player) {
             SC_LOG("companion: despawned by command");
         }
         g_companion = nullptr;
+        g_mesh_comp = nullptr;
+        g_male_mesh = nullptr;
         g_fighter = {};
         g_enabled = false;
         snprintf(g_last_action, sizeof(g_last_action), "despawned");
@@ -446,6 +452,8 @@ void TickCompanion() {
         g_world = world;
         g_world_frame = hooks::FrameCount();
         g_companion = nullptr;
+        g_mesh_comp = nullptr;
+        g_male_mesh = nullptr;
         g_fighter = {};
         g_ptargets = {};
         g_spawn_attempted = false;
@@ -497,6 +505,8 @@ void TickCompanion() {
             SC_LOG("companion: body lost (dead or invalid) -- will respawn");
             snprintf(g_last_action, sizeof(g_last_action), "ped_down");
             g_companion = nullptr;
+            g_mesh_comp = nullptr;
+            g_male_mesh = nullptr;
             g_fighter = {};
             g_ptargets = {};
             g_respawn_frames = 120; // ~2s before trying again
@@ -528,6 +538,27 @@ void TickCompanion() {
             g_maintain_phase = 0;
             if (g_fighter.health && GetHealth(g_fighter) < GetMaxHealth(g_fighter)) {
                 SetHealth(g_fighter, GetMaxHealth(g_fighter));
+            }
+            // Mesh watchdog: Sifu's outfit system re-applies the outfit mesh
+            // after spawn (BeginPlay/possess), silently undoing our swap.
+            // Read the component's SkeletalMesh field (USkinnedMeshComponent
+            // +0x4C0) and re-assert ours whenever it drifts.
+            if (g_mesh_comp && g_male_mesh) {
+                auto** cur = reinterpret_cast<ue::UObject**>(
+                    reinterpret_cast<char*>(g_mesh_comp) + 0x4C0);
+                if (*cur != g_male_mesh) {
+                    struct SetMeshParams {
+                        ue::UObject* NewMesh;
+                        bool bReinitPose;
+                    } mp = {g_male_mesh, true};
+                    if (ue::CallFunction(g_mesh_comp, L"SetSkeletalMesh", &mp)) {
+                        static int reapply_count = 0;
+                        if (++reapply_count <= 5) {
+                            SC_LOG("companion: mesh re-applied (outfit reset #%d)",
+                                   reapply_count);
+                        }
+                    }
+                }
             }
         }
     }
