@@ -114,20 +114,52 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
         L"/Game/Characters/MainChar/W/Meshes/Orig/SK_W_Orig.SK_W_Orig";
     ue::UObject* wanzhao = ue::FindObjectByPath(kMeshPath);
     if (!wanzhao) {
-        struct LoadAssetParams {
-            ue::FName path;
-            void* sub_data;
-            std::int32_t sub_num;
-            std::int32_t sub_max;
-            ue::UObject* ReturnValue;
-        } lap = {};
-        ue::MakeFName(kMeshPath, &lap.path);
+        // Do NOT build FSoftObjectPath by hand -- its layout differs on this
+        // engine fork and LoadAsset_Blocking crashes copying the param. Instead
+        // let the engine build the TSoftObjectPtr (FString input is safe), then
+        // feed those exact bytes back to the resolver.
+        static wchar_t kPath[] =
+            L"/Game/Characters/MainChar/W/Meshes/Orig/SK_W_Orig.SK_W_Orig";
+        struct FStringParam {
+            const wchar_t* data;
+            std::int32_t num;
+            std::int32_t max;
+        };
+        struct ConvParams {
+            FStringParam in;
+            std::uint8_t soft_ptr[96];
+        } conv = {};
+        conv.in.data = kPath;
+        conv.in.num = conv.in.max = 59;
         ue::UObject* kismet = ue::FindObjectByPath(
             L"/Script/Engine.Default__KismetSystemLibrary");
-        if (kismet && ue::CallFunction(kismet, L"LoadAsset_Blocking", &lap)) {
-            wanzhao = lap.ReturnValue;
-            SC_LOG("companion: LoadAsset_Blocking -> %p",
-                   static_cast<void*>(wanzhao));
+        if (kismet && ue::CallFunction(
+                          kismet, L"Conv_StringToSoftObjectReference", &conv)) {
+            struct ResolveParams {
+                std::uint8_t soft_ptr[96];
+                std::uint8_t tail[32];
+            } resolve = {};
+            memcpy(resolve.soft_ptr, conv.soft_ptr, sizeof(conv.soft_ptr));
+            if (ue::CallFunction(kismet, L"Conv_SoftObjectReferenceToObject",
+                                 &resolve)) {
+                // ReturnValue offset depends on the unknown TSoftObjectPtr
+                // size. Scan the zeroed region descending so a WeakPtr tail
+                // inside the soft ptr cannot be mistaken for the result.
+                for (std::size_t off = 56; off >= 24; off -= 8) {
+                    ue::UObject* cand =
+                        *reinterpret_cast<ue::UObject**>(resolve.soft_ptr + off);
+                    if (cand) {
+                        wanzhao = cand;
+                        SC_LOG("companion: soft-ref resolve -> %p (ret@%zu)",
+                               static_cast<void*>(wanzhao), off);
+                        break;
+                    }
+                }
+            } else {
+                SC_LOG("companion: Conv_SoftObjectReferenceToObject missing");
+            }
+        } else {
+            SC_LOG("companion: Conv_StringToSoftObjectReference missing");
         }
     }
     if (mesh_comp && wanzhao) {
