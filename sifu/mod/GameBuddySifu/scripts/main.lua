@@ -803,14 +803,18 @@ end)
 RegisterKeyBind(VK_G, function()
     ExecuteInGameThread(shootStep)
 end)
+RegisterKeyBind(0x05, function() -- mouse XButton1 (side button) also fires
+    ExecuteInGameThread(shootStep)
+end)
 
 -- Game-thread pump: commands, state collection, follow steering, aim dot.
+-- NB: LoopAsync STOPS when the callback returns true — must return false.
 LoopAsync(120, function()
     ExecuteInGameThread(function()
         local ok, err = pcall(gameTick)
         if not ok then log("gameTick: " .. tostring(err)) end
     end)
-    return true
+    return false
 end)
 
 -- Async pump: serializes latestState and picks up commands.lua. File I/O only —
@@ -823,7 +827,7 @@ LoopAsync(1000, function()
         local ok, body = pcall(encode, snap)
         if ok and writeFile(STATE_TMP, body) then os.rename(STATE_TMP, STATE_FILE) end
     end
-    return true
+    return false
 end)
 
 os.execute('mkdir "' .. RUNTIME_DIR .. '" 2>nul')

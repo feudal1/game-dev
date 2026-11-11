@@ -70,6 +70,12 @@ mod 写到 `%TEMP%\GameBuddySifu\`（state.json / commands.lua），不进游戏
 SwitchToFriendly/SetMesh/trace returns/zeroed stats），「没出来」先看它再
 看 UE4SS 控制台。state.json 的 `context.debug` 也带发现状态。
 
+踩过的坑：**`LoopAsync` 回调返回 true = 停止循环**（不是"继续"）。
+两个泵必须 `return false`，否则 mod 加载后跑一拍即死——症状就是
+「loaded 有、之后全没」：没人、没枪、没状态文件。
+
+开火键：**G** 或**鼠标侧键 XButton1** 都触发 hitscan。
+
 ## 游戏内按键
 
 - 同伴**自动出现**：玩家 pawn 就绪 ~5 秒后自动召唤；被打死后 ~8 秒自动重生。
