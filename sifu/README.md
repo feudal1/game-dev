@@ -38,11 +38,31 @@ mod 写到 `%TEMP%\GameBuddySifu\`（state.json / commands.lua），不进游戏
   翻成友军——它自带战斗脑，会自己打敌人。没有在场 spawner 时退回
   deferred spawn + `SpawnDefaultController`。
 - **血量**：`UStatsComponent:BPF_GetStat(ECharacterStat)`。枚举值用
-  UEnum `ForEachName` 按名字（Health/Life）解；解不到时启动探针，
+  UEnum `GetNameByValue` 按名字（Health/Life）解；解不到时启动探针，
   哪个索引的值受伤下降就锁哪个——受伤自动标定，无需查表。
 - **移动**：`Controller:MoveToActor/MoveToLocation` 每 ~1.5s 补发；
   战斗走位交给原 AI 脑，我们只控站位。`stop` 调 `StopMovement`。
 - **攻击**：`BPF_ForceEnemy(最近敌对, Combat)` 指向最近的非玩家 FightingCharacter。
+
+## 自定义规格（2026-11-11）
+
+- **同伴无敌**：每拍 `BPF_SetStat(healthIdx, 100000)` 回满，打不死。
+- **同伴零伤害**：生成后把名字含 Damage/Attack/Strength/Power 的
+  ECharacterStat 全 `BPF_SetStat(0)`（枚举名表进 mod.log，可核对）。
+- **挽昼皮**：`companion:BPF_SetMesh(LoadAsset("/Game/Characters/MainChar/W/Meshes/SK_W_MainChar_01"), true)`——
+  就是 `pakchunk99-XXX-P.pak` 里那个网格（玩家同款 mod 皮）；pak 不在时
+  LoadAsset 失败、同伴保持敌人外观，不报错。
+- **玩家打枪**：**G** = hitscan。屏幕中央的点是 `DrawDebugSphere`
+  画在 `LineTraceSingle` 准星落点上（无目标时挂在 15m 处）；
+  命中敌人走 `GameplayStatics::ApplyDamage`（50），失败退
+  `BPF_AddStat(healthIdx, -50)`。没有枪模型——Sifu 原生没有枪械资产，
+  手感是准星+伤害。
+
+## 排错
+
+`%TEMP%\GameBuddySifu\mod.log` 记录每一步（player/enemy template/spawner/
+SwitchToFriendly/SetMesh/trace returns/zeroed stats），「没出来」先看它再
+看 UE4SS 控制台。state.json 的 `context.debug` 也带发现状态。
 
 ## 游戏内按键
 

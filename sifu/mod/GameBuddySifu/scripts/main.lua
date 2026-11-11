@@ -8,36 +8,55 @@
 -- Thread rule (same as ScriptHookV): UObject access only via ExecuteInGameThread
 -- or UFunction hooks; the LoopAsync loops do file I/O and plain tables only.
 --
--- Discovery is fully runtime-driven (no F9 needed): the companion is spawned by
--- the game's own AAISpawner cloned from a live enemy's class, then flipped to an
--- ally with UAIFightingComponent:BPF_SwitchToFriendly.
+-- Everything is runtime-discovered: companion = enemy class cloned into the
+-- game's own AAISpawner, flipped ally via BPF_SwitchToFriendly, made
+-- invincible + zero-damage via StatsComponent stats resolved by enum name.
+-- Player hitscan: G fires at the debug-dot aim point, ApplyDamage on hit.
+-- Companion skin: BPF_SetMesh with the pak-mod mesh (LoadAsset path below).
 
 local TAG = "[GameBuddySifu] "
 local RUNTIME_DIR = (os.getenv("TEMP") or ".") .. "\\GameBuddySifu"
 local STATE_FILE = RUNTIME_DIR .. "\\state.json"
 local STATE_TMP = RUNTIME_DIR .. "\\state.json.tmp"
 local CMD_FILE = RUNTIME_DIR .. "\\commands.lua"
+local LOG_FILE = RUNTIME_DIR .. "\\mod.log"
 
-local CLS_FIGHTING_CHAR = "FightingCharacter"   -- AFightingCharacter (Source/Sifu)
-local CLS_AI_SPAWNER = "/Script/Sifu.AISpawner" -- AAISpawner, game-native spawner
-local CLS_FIGHTING_COMP = "AIFightingComponent" -- UAIFightingComponent
-local CLS_STATS_COMP = "StatsComponent"         -- UStatsComponent
+local CLS_FIGHTING_CHAR = "FightingCharacter"
+local CLS_AI_SPAWNER = "/Script/Sifu.AISpawner"
+local CLS_FIGHTING_COMP = "AIFightingComponent"
+local CLS_STATS_COMP = "StatsComponent"
 local ENUM_STAT = "/Script/Sifu.ECharacterStat"
 local ENUM_BEHAVIOR = "/Script/Sifu.EGlobalBehaviors"
 local ENUM_FACTION = "/Script/Sifu.EFactionsEnums"
+-- Pak-mod mesh (挽昼). Resolves only when pakchunk99-XXX-P.pak is installed;
+-- LoadAsset fails gracefully and the companion keeps its enemy look.
+local COMPANION_MESH = "/Game/Characters/MainChar/W/Meshes/SK_W_MainChar_01"
+
+local SHOT_DAMAGE = 50.0
+local SHOT_RANGE = 6000.0   -- cm
+local INVINCIBLE_HP = 100000
+local AUTO_SPAWN_DELAY = 20 -- ~5s after player found, at ~120ms ticks
+local RESPAWN_DELAY = 64    -- ~8s after companion lost
+local VK_F9, VK_F10, VK_F11, VK_G = 0x78, 0x79, 0x7A, 0x47
 
 local playerPawn = nil      -- UObject, game thread only
 local companion = nil       -- UObject, game thread only
 local companionSpawner = nil
+local companionTuned = false
 local enemyTemplateClass = nil -- UClass captured from a live enemy
-local statHealthIndex = nil    -- ECharacterStat value whose name contains Health
-local statProbeLast = {}       -- per-index last stat value, self-calibrating health idx
-local behaviorCombat = nil     -- EGlobalBehaviors value for combat/fight
-local factionAlly = nil        -- EFactionsEnums value for player/ally faction
-local enabled = true        -- F11 toggles; off = despawn + no auto-spawn
-local autoSpawnAt = nil     -- tick when auto-spawn is due (nil = not scheduled)
-local AUTO_SPAWN_DELAY = 20 -- ~5s after player found, at 250ms ticks
-local RESPAWN_DELAY = 32    -- ~8s after companion lost
+local statHealthIndex = nil
+local statNameByIndex = {}     -- ECharacterStat value -> display name
+local statProbeLast = {}
+local behaviorCombat = nil
+local factionAlly = nil
+local companionMesh = nil      -- cached LoadAsset result (false = tried, missing)
+local camera = nil
+local lastAimPoint = nil       -- FVector table, for logging/shoot origin check
+local lastAimTarget = nil      -- AActor under the dot right now
+local aimLogged = false
+local drawLogged = false
+local enabled = true
+local autoSpawnAt = nil
 local mode = "follow"       -- follow | goto | stop | attack
 local gotoTarget = nil
 local lastPlayerHealth = nil
@@ -46,8 +65,39 @@ local lastActionResult = {} -- plain table, mirrors context.last_action
 local pendingEvents = {}    -- plain table queue
 local pendingCommands = {}  -- plain table queue, drained on game thread
 local latestState = nil     -- plain table, serialized by async writer
-local moveReissueAt = 0     -- throttle MoveToActor/MoveToLocation calls
+local moveReissueAt = 0
 local tickCount = 0
+local debugInfo = {}          -- plain table surfaced into state.context.debug
+
+-- ---------- log / file helpers (async-safe: plain strings only) ----------
+
+local function log(s)
+    print(TAG .. s .. "\n")
+    local f = io.open(LOG_FILE, "a")
+    if f then f:write(os.date("%H:%M:%S ") .. s .. "\n") f:close() end
+end
+
+local function writeFile(path, text)
+    local f = io.open(path, "w")
+    if not f then return false end
+    f:write(text)
+    f:close()
+    return true
+end
+
+local function readCommandFile()
+    local f = io.open(CMD_FILE, "r")
+    if not f then return nil end
+    local body = f:read("*a")
+    f:close()
+    os.remove(CMD_FILE)
+    local ok, cmds = pcall(load(body))
+    if not ok or type(cmds) ~= "table" then
+        log("bad commands.lua: " .. tostring(cmds))
+        return nil
+    end
+    return cmds
+end
 
 -- ---------- tiny JSON encoder (strings/numbers/bools/tables; no cycles) ----------
 local function encode(v, out)
@@ -79,55 +129,46 @@ local function encode(v, out)
     return table.concat(out)
 end
 
-local function writeFile(path, text)
-    local f = io.open(path, "w")
-    if not f then return false end
-    f:write(text)
-    f:close()
-    return true
-end
-
-local function readCommandFile()
-    local f = io.open(CMD_FILE, "r")
-    if not f then return nil end
-    local body = f:read("*a")
-    f:close()
-    os.remove(CMD_FILE)
-    local ok, cmds = pcall(load(body))
-    if not ok or type(cmds) ~= "table" then
-        print(TAG .. "bad commands.lua: " .. tostring(cmds) .. "\n")
-        return nil
-    end
-    return cmds
-end
-
 -- ---------- runtime discovery helpers (game thread only) ----------
 
+local function sName(o)
+    local ok, n = pcall(function() return o:GetFullName() end)
+    return ok and n or tostring(o)
+end
+
 local function enumValueByName(enumPath, fragments)
-    -- Resolve an enum integer by display-name fragment, e.g. "Health" in
-    -- ECharacterStat. ForEachName callback arg order differs across UE4SS
-    -- builds, so detect which arg is the string.
     local e = StaticFindObject(enumPath)
     if not e then return nil end
     local found = nil
-    local ok = pcall(function()
+    pcall(function()
         e:ForEachName(function(a, b)
             local name, value = a, b
             if type(a) == "number" then name, value = b, a end
             name = tostring(name)
             for _, frag in ipairs(fragments) do
-                if name:find(frag, 1, true) then
-                    found = tonumber(value) or value
-                end
+                if name:find(frag, 1, true) then found = tonumber(value) or value end
             end
         end)
     end)
-    if not ok then print(TAG .. "enum scan failed: " .. enumPath .. "\n") end
     return found
 end
 
+local function buildStatNameMap()
+    if next(statNameByIndex) then return end
+    local e = StaticFindObject(ENUM_STAT)
+    if not e then return end
+    for i = 0, 31 do
+        local ok, n = pcall(function() return e:GetNameByValue(i) end)
+        if ok and n and tostring(n) ~= "None" then statNameByIndex[i] = tostring(n) end
+    end
+    if next(statNameByIndex) then
+        local parts = {}
+        for i, n in pairs(statNameByIndex) do parts[#parts + 1] = i .. "=" .. n end
+        log("ECharacterStat map: " .. table.concat(parts, " "))
+    end
+end
+
 local function findComponent(owner, classShortName)
-    -- Components have no class-name wildcarding, so match by GetOwner.
     for _, c in pairs(FindAllOf(classShortName) or {}) do
         if c:IsValid() then
             local ok, o = pcall(function() return c:GetOwner() end)
@@ -150,8 +191,10 @@ local function findPlayer()
         if ok and isp and o:IsValid() then found = o end
     end)
     if found then return found end
-    local pc = FindFirstOf("PlayerController")
-    if pc and pc:IsValid() and pc.Pawn and pc.Pawn:IsValid() then return pc.Pawn end
+    for _, pcName in ipairs({ "PlayerController", "SCPlayerController" }) do
+        local pc = FindFirstOf(pcName)
+        if pc and pc:IsValid() and pc.Pawn and pc.Pawn:IsValid() then return pc.Pawn end
+    end
     return nil
 end
 
@@ -174,7 +217,7 @@ local function findLiveSpawner()
     return nil
 end
 
--- ---------- state readers ----------
+-- ---------- stats / state readers ----------
 
 local function pos(actor)
     if not actor or not actor:IsValid() then return nil end
@@ -183,48 +226,80 @@ local function pos(actor)
     return { x = math.floor(v.X + 0.5), y = math.floor(v.Y + 0.5), z = math.floor(v.Z + 0.5) }
 end
 
-local function statIndex(actor, idx)
-    local stats = findComponent(actor, CLS_STATS_COMP)
-    if not stats then return nil end
+local function statComp(actor)
+    if not actor or not actor:IsValid() then return nil end
+    return findComponent(actor, CLS_STATS_COMP)
+end
+
+local function statValue(stats, idx)
     local ok, v = pcall(function() return stats:BPF_GetStat(idx) end)
     if ok and type(v) == "number" then return math.floor(v + 0.5) end
     return nil
 end
 
 local function healthOf(actor)
-    if not actor or not actor:IsValid() then return nil end
-    if statHealthIndex then
-        return statIndex(actor, statHealthIndex)
-    end
-    return nil
+    if not statHealthIndex then return nil end
+    local stats = statComp(actor)
+    return stats and statValue(stats, statHealthIndex) or nil
 end
 
 local function probeStats(actor)
-    -- Scan ECharacterStat indices; if statHealthIndex is still unknown, lock
-    -- onto the first index whose value *drops* over time (damage
-    -- self-identifies the health stat).
+    -- Resolve the health stat by enum display name first; if the name lookup
+    -- failed, lock onto the first index whose value *drops* over time
+    -- (damage self-identifies the health stat).
     if statHealthIndex then return end
-    local stats = findComponent(actor, CLS_STATS_COMP)
+    buildStatNameMap()
+    for i, name in pairs(statNameByIndex) do
+        if name:find("Health") or name:find("Life") then
+            statHealthIndex = i
+            log("health stat resolved by name: index " .. i .. " (" .. name .. ")")
+            return
+        end
+    end
+    local stats = statComp(actor)
     if not stats then return end
     for i = 0, 15 do
-        local ok, v = pcall(function() return stats:BPF_GetStat(i) end)
-        if ok and type(v) == "number" then
-            v = math.floor(v + 0.5)
+        local v = statValue(stats, i)
+        if v then
             local prev = statProbeLast[i]
             if prev and prev - v >= 1 then
                 statHealthIndex = i
-                print(TAG .. "health stat locked: ECharacterStat index " .. i .. "\n")
+                log("health stat locked by drop: index " .. i)
             end
             statProbeLast[i] = v
         end
     end
 end
 
+local function setStat(actor, idx, value)
+    local stats = statComp(actor)
+    if not stats then return false end
+    return pcall(function() stats:BPF_SetStat(idx, value) end)
+end
+
+-- ---------- companion tuning: invincible + zero damage ----------
+
+local function tuneCompanion()
+    if not (companion and companion:IsValid()) then return end
+    if statHealthIndex then
+        local hp = healthOf(companion)
+        if not hp or hp < INVINCIBLE_HP then setStat(companion, statHealthIndex, INVINCIBLE_HP) end
+    end
+    if not companionTuned then
+        companionTuned = true
+        local zeroed = {}
+        for i, name in pairs(statNameByIndex) do
+            if name:find("Damage") or name:find("Attack") or name:find("Strength") or name:find("Power") then
+                if setStat(companion, i, 0) then zeroed[#zeroed + 1] = name end
+            end
+        end
+        log("companion tuned: zeroed stats = " .. (#zeroed > 0 and table.concat(zeroed, ",") or "none found"))
+    end
+end
+
 -- ---------- companion lifecycle ----------
 
 local function captureTemplates()
-    -- Grab a live enemy's class as the spawn template + copy faction/spawner
-    -- defaults from a live AISpawner.
     if not enemyTemplateClass then
         eachEnemy(function(o)
             if not enemyTemplateClass then enemyTemplateClass = o:GetClass() end
@@ -242,6 +317,9 @@ local function captureTemplates()
                 factionAlly = playerPawn.m_eFaction
             end
         end)
+        debugInfo.liveSpawner = sName(spawner)
+    else
+        debugInfo.liveSpawner = false
     end
     if statHealthIndex == nil then
         statHealthIndex = enumValueByName(ENUM_STAT, { "Health", "Life", "HP" })
@@ -258,28 +336,36 @@ local function flipToAlly(pawn)
     local comp = findComponent(pawn, CLS_FIGHTING_COMP)
     if comp then
         local ok, err = pcall(function() comp:BPF_SwitchToFriendly(false) end)
-        print(TAG .. "BPF_SwitchToFriendly ok=" .. tostring(ok) .. " " .. tostring(err) .. "\n")
+        log("BPF_SwitchToFriendly ok=" .. tostring(ok) .. " " .. tostring(err))
         return ok
     end
-    print(TAG .. "no fighting component on companion yet\n")
+    log("no fighting component on companion yet")
     return false
+end
+
+local function applyMesh(pawn)
+    if companionMesh == nil then
+        local ok, m = pcall(function() return LoadAsset(COMPANION_MESH) end)
+        companionMesh = (ok and m) or false
+        log("mesh asset " .. COMPANION_MESH .. " -> " .. tostring(companionMesh ~= false))
+    end
+    if companionMesh then
+        local ok, err = pcall(function() pawn:BPF_SetMesh(companionMesh, true) end)
+        log("BPF_SetMesh ok=" .. tostring(ok) .. " " .. tostring(err))
+    end
 end
 
 local function spawnCompanion(quiet)
     captureTemplates()
     local function fail(detail)
+        debugInfo.lastFail = detail
         if not quiet then
             lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = false, detail = detail }
         end
+        log("spawn fail: " .. detail)
     end
-    if not (playerPawn and playerPawn:IsValid()) then
-        fail("no player pawn")
-        return
-    end
-    if not enemyTemplateClass then
-        fail("no enemy alive to clone class from")
-        return
-    end
+    if not (playerPawn and playerPawn:IsValid()) then fail("no player pawn") return end
+    if not enemyTemplateClass then fail("no enemy alive to clone class from") return end
     local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
     local world = playerPawn:GetWorld()
     local p = playerPawn:K2_GetActorLocation()
@@ -304,7 +390,7 @@ local function spawnCompanion(quiet)
             if not quiet then
                 lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = true, detail = "spawner queued" }
             end
-            print(TAG .. "AISpawner queued, waiting for pawn\n")
+            log("AISpawner queued, waiting for pawn")
             return
         end
     end
@@ -318,25 +404,26 @@ local function spawnCompanion(quiet)
         pcall(function() actor:SpawnDefaultController() end)
         companion = actor
         flipToAlly(companion)
+        applyMesh(companion)
         pendingEvents[#pendingEvents + 1] = { type = "spawned" }
         if not quiet then
             lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = true, detail = "direct spawn" }
         end
-        print(TAG .. "companion spawned: " .. companion:GetFullName() .. "\n")
+        log("companion spawned: " .. sName(companion))
     else
         fail("spawn call failed")
     end
 end
 
 local function pollSpawner()
-    -- A queued AAISpawner produces the pawn asynchronously; pick it up.
     if companion or not (companionSpawner and companionSpawner:IsValid()) then return end
     local ok, pawn = pcall(function() return companionSpawner:BPF_GetSpawnedAI() end)
     if ok and pawn and pawn:IsValid() then
         companion = pawn
         flipToAlly(companion)
+        applyMesh(companion)
         pendingEvents[#pendingEvents + 1] = { type = "spawned" }
-        print(TAG .. "companion picked from spawner: " .. pawn:GetFullName() .. "\n")
+        log("companion picked from spawner: " .. sName(pawn))
     end
 end
 
@@ -350,7 +437,7 @@ local function despawnCompanion()
         pcall(function() companionSpawner:BPF_UnSpawnAIDelayed() end)
         pcall(function() companionSpawner:K2_DestroyActor() end)
     end
-    companion, companionSpawner = nil, nil
+    companion, companionSpawner, companionTuned = nil, nil, false
     mode = "follow"
     pendingEvents[#pendingEvents + 1] = { type = "despawned" }
 end
@@ -361,6 +448,7 @@ local function nearestEnemy(maxDist)
     local best, bestD = nil, maxDist or math.huge
     if not playerPawn then return nil end
     local p = pos(playerPawn)
+    if not p then return nil end
     eachEnemy(function(o)
         local q = pos(o)
         if not q then return end
@@ -412,14 +500,11 @@ function handlers.anim(c)
     return { ok = false, detail = "anim not wired yet (need montage/sequence asset names)" }
 end
 function handlers.heal(c)
-    -- Restore companion health via StatsComponent BPF_SetStat (same enum as read).
     if not (companion and companion:IsValid() and statHealthIndex) then
         return { ok = false, detail = "no companion or health stat unknown" }
     end
-    local stats = findComponent(companion, CLS_STATS_COMP)
-    local amount = tonumber(c.amount) or 100
-    local ok = pcall(function() stats:BPF_SetStat(statHealthIndex, amount) end)
-    return { ok = ok }
+    local amount = tonumber(c.amount) or INVINCIBLE_HP
+    return { ok = setStat(companion, statHealthIndex, amount) }
 end
 
 local function applyCommand(c)
@@ -432,8 +517,6 @@ local function applyCommand(c)
 end
 
 local function followStep()
-    -- Re-issue AIController move orders on a slow cadence; the fighting brain
-    -- keeps combat decisions, we just steer where it stands.
     if not (companion and companion:IsValid() and playerPawn) then return end
     local p = playerPawn:K2_GetActorLocation()
     local q = companion:K2_GetActorLocation()
@@ -444,7 +527,7 @@ local function followStep()
         return
     end
     if tickCount < moveReissueAt then return end
-    moveReissueAt = tickCount + 6 -- ~1.5s at 250ms ticks
+    moveReissueAt = tickCount + 12 -- ~1.5s at ~120ms ticks
     local ctrl = companion.Controller
     if not (ctrl and ctrl:IsValid()) then return end
     if mode == "stop" then
@@ -461,12 +544,101 @@ local function followStep()
     end
 end
 
+-- ---------- player hitscan: aim dot + G to shoot ----------
+
+local function cameraVectors()
+    if not (camera and camera:IsValid()) then camera = FindFirstOf("PlayerCameraManager") end
+    if not (camera and camera:IsValid()) then return nil end
+    local okLoc, loc = pcall(function() return camera:GetCameraLocation() end)
+    if not okLoc or not loc then return nil end
+    local okF, fwd = pcall(function() return camera:GetActorForwardVector() end)
+    if not okF or not fwd then
+        local okR, rot = pcall(function() return camera:GetCameraRotation() end)
+        if not okR or not rot then return nil end
+        local p, y = math.rad(rot.Pitch or 0), math.rad(rot.Yaw or 0)
+        fwd = { X = math.cos(p) * math.cos(y), Y = math.cos(p) * math.sin(y), Z = math.sin(p) }
+    end
+    return loc, fwd
+end
+
+local function aimStep()
+    -- Dot at the camera-center aim point via LineTraceSingle + DrawDebugSphere.
+    local loc, fwd = cameraVectors()
+    if not loc then return end
+    local ksl = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+    if not ksl then return end
+    local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+    local world = gs and gs:GetWorld() or (playerPawn and playerPawn:GetWorld())
+    local stop = { X = loc.X + fwd.X * SHOT_RANGE, Y = loc.Y + fwd.Y * SHOT_RANGE, Z = loc.Z + fwd.Z * SHOT_RANGE }
+    lastAimTarget = nil
+    local point = { X = loc.X + fwd.X * 1500.0, Y = loc.Y + fwd.Y * 1500.0, Z = loc.Z + fwd.Z * 1500.0 }
+    local ok, rets = pcall(function()
+        -- LineTraceSingle(WorldContext, Start, End, ETraceTypeQuery, bTraceComplex,
+        -- ActorsToIgnore, EDrawDebugTrace, out HitResult, bIgnoreSelf, color, hitColor, drawTime)
+        return { ksl:LineTraceSingle(world, loc, stop, 0, false, nil, 0, nil, true, nil, nil, 0.0) }
+    end)
+    if not aimLogged then
+        aimLogged = true
+        local kinds = {}
+        if type(rets) == "table" then
+            for _, r in ipairs(rets) do kinds[#kinds + 1] = type(r) end
+        end
+        log("aim trace ok=" .. tostring(ok) .. " returns=" .. table.concat(kinds, ","))
+    end
+    if ok and rets then
+        -- Out params come back after the return value; find the HitResult table.
+        local hit = nil
+        for _, r in ipairs(rets) do
+            if type(r) == "table" and (r.ImpactPoint or r.HitActor or r.Actor) then hit = r break end
+        end
+        if hit and hit.ImpactPoint then
+            point = hit.ImpactPoint
+            lastAimTarget = hit.HitActor or (hit.GetActor and hit:GetActor()) or hit.Actor
+        end
+    end
+    lastAimPoint = point
+    local okDraw, errDraw = pcall(function()
+        ksl:DrawDebugSphere(world, point, 3.0, 8,
+            { R = 1.0, G = 0.0, B = 0.0, A = 1.0 }, 0.25, 0.0)
+    end)
+    if not drawLogged then
+        drawLogged = true
+        log("DrawDebugSphere ok=" .. tostring(okDraw) .. " " .. tostring(errDraw))
+    end
+end
+
+local function shootStep()
+    aimStep()
+    if not (lastAimTarget and lastAimTarget:IsValid()) then
+        if lastAimTarget then log("shot: nothing under dot") end
+        return
+    end
+    if lastAimTarget == playerPawn or lastAimTarget == companion then return end
+    local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+    local pc = FindFirstOf("PlayerController")
+    local ok, err = pcall(function()
+        gs:ApplyDamage(lastAimTarget, SHOT_DAMAGE, pc, playerPawn, nil)
+    end)
+    if not ok then
+        -- Fallback: subtract the health stat directly.
+        local stats = statComp(lastAimTarget)
+        if stats and statHealthIndex then
+            local hp = statValue(stats, statHealthIndex)
+            if hp then ok = pcall(function() stats:BPF_AddStat(statHealthIndex, -SHOT_DAMAGE) end) end
+        end
+    end
+    log("shot " .. tostring(lastAimTarget and sName(lastAimTarget)) .. " ok=" .. tostring(ok) .. " " .. tostring(err))
+end
+
+-- ---------- state / tick ----------
+
 local function buildState()
     local state = {
         you = { health = healthOf(playerPawn), pos = pos(playerPawn) },
         context = {
             source = "sifu",
-            sifu_help = "follow/goto{x,y,z}/stop/recall/teleport(spawn missing)/despawn/attack{max_dist?}/heal{amount?}; anim stubbed",
+            sifu_help = "follow/goto{x,y,z}/stop/recall|teleport(spawn missing)/despawn/attack{max_dist?}/heal{amount?}; companion is invincible and deals no damage",
+            debug = debugInfo,
         },
     }
     if companion and companion:IsValid() then
@@ -487,23 +659,23 @@ local function gameTick()
     tickCount = tickCount + 1
     if not playerPawn or not playerPawn:IsValid() then
         playerPawn = findPlayer()
+        debugInfo.player = false
         if not playerPawn then return end
-        print(TAG .. "player pawn: " .. playerPawn:GetFullName() .. "\n")
+        debugInfo.player = sName(playerPawn)
+        log("player pawn: " .. debugInfo.player)
         captureTemplates()
-        print(TAG .. "enemy template: " .. tostring(enemyTemplateClass and enemyTemplateClass:GetFullName()) ..
+        log("enemy template: " .. tostring(enemyTemplateClass and sName(enemyTemplateClass)) ..
             " healthIdx=" .. tostring(statHealthIndex) ..
             " combatBehavior=" .. tostring(behaviorCombat) ..
-            " allyFaction=" .. tostring(factionAlly) .. "\n")
+            " allyFaction=" .. tostring(factionAlly))
     end
     if companion and not companion:IsValid() then
         companion = nil
+        companionTuned = false
         pendingEvents[#pendingEvents + 1] = { type = "ped_down" }
         if enabled then autoSpawnAt = tickCount + RESPAWN_DELAY end
     end
     pollSpawner()
-    -- Auto-summon: a few seconds after the player pawn appears, and again after
-    -- the companion is lost (same behavior as the GTA bridge). F11/commands
-    -- turn it off via `enabled`.
     if enabled and not companion and not companionSpawner then
         if not autoSpawnAt then autoSpawnAt = tickCount + AUTO_SPAWN_DELAY end
         if tickCount >= autoSpawnAt then
@@ -511,7 +683,10 @@ local function gameTick()
             spawnCompanion(true)
         end
     end
-    if companion then autoSpawnAt = nil end
+    if companion then
+        autoSpawnAt = nil
+        tuneCompanion()
+    end
     if #pendingCommands > 0 then
         for _, c in ipairs(pendingCommands) do
             lastActionResult[#lastActionResult + 1] = applyCommand(c)
@@ -530,18 +705,23 @@ local function gameTick()
     end
     lastPedHealth = chp or lastPedHealth
     followStep()
+    aimStep()
+    debugInfo.template = enemyTemplateClass and true or false
+    debugInfo.spawnerQueued = companionSpawner ~= nil
+    debugInfo.companion = companion and sName(companion) or false
+    debugInfo.enabled = enabled
     latestState = buildState()
 end
 
--- Keybinds: F9 dumps fighting chars/spawners/stats into the UE4SS log
--- (debug only, not needed for normal use). F10 spawn/recall, F11 despawn.
-local VK_F9, VK_F10, VK_F11 = 0x78, 0x79, 0x7A
+-- Keybinds: F9 dumps debug info to mod.log. F10 spawn/recall, F11 master
+-- toggle (off = despawn + no auto-spawn). G = hitscan shot at the aim dot.
 RegisterKeyBind(VK_F9, function()
     ExecuteInGameThread(function()
-        print(TAG .. "---- dump ----\n")
-        eachEnemy(function(o) print(TAG .. "enemy: " .. o:GetFullName() .. "\n") end)
-        local s = findLiveSpawner()
-        if s then print(TAG .. "spawner: " .. s:GetFullName() .. "\n") end
+        log("---- dump ---- player=" .. tostring(debugInfo.player) ..
+            " template=" .. tostring(enemyTemplateClass and sName(enemyTemplateClass)) ..
+            " spawner=" .. tostring(debugInfo.liveSpawner) ..
+            " healthIdx=" .. tostring(statHealthIndex))
+        eachEnemy(function(o) log("enemy: " .. sName(o)) end)
     end)
 end)
 RegisterKeyBind(VK_F10, function()
@@ -554,15 +734,18 @@ RegisterKeyBind(VK_F11, function()
     ExecuteInGameThread(function()
         enabled = not enabled
         if not enabled then despawnCompanion() else autoSpawnAt = tickCount + AUTO_SPAWN_DELAY end
-        print(TAG .. (enabled and "enabled" or "disabled") .. "\n")
+        log(enabled and "enabled" or "disabled")
     end)
 end)
+RegisterKeyBind(VK_G, function()
+    ExecuteInGameThread(shootStep)
+end)
 
--- Game-thread pump: applies queued commands + refreshes the plain-table state.
-LoopAsync(250, function()
+-- Game-thread pump: commands, state collection, follow steering, aim dot.
+LoopAsync(120, function()
     ExecuteInGameThread(function()
         local ok, err = pcall(gameTick)
-        if not ok then print(TAG .. "gameTick: " .. tostring(err) .. "\n") end
+        if not ok then log("gameTick: " .. tostring(err)) end
     end)
     return true
 end)
@@ -581,4 +764,5 @@ LoopAsync(1000, function()
 end)
 
 os.execute('mkdir "' .. RUNTIME_DIR .. '" 2>nul')
-print(TAG .. "loaded; runtime dir: " .. RUNTIME_DIR .. "\n")
+os.remove(LOG_FILE)
+log("loaded; runtime dir: " .. RUNTIME_DIR)
