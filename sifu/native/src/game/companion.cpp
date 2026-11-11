@@ -114,52 +114,51 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
         L"/Game/Characters/MainChar/W/Meshes/Orig/SK_W_Orig.SK_W_Orig";
     ue::UObject* wanzhao = ue::FindObjectByPath(kMeshPath);
     if (!wanzhao) {
-        // Do NOT build FSoftObjectPath by hand -- its layout differs on this
-        // engine fork and LoadAsset_Blocking crashes copying the param. Instead
-        // let the engine build the TSoftObjectPtr (FString input is safe), then
-        // feed those exact bytes back to the resolver.
-        static wchar_t kPath[] =
-            L"/Game/Characters/MainChar/W/Meshes/Orig/SK_W_Orig.SK_W_Orig";
-        struct FStringParam {
-            const wchar_t* data;
-            std::int32_t num;
-            std::int32_t max;
+        // SK_W_Orig is only referenced by a tiny loader map in the pak, so it
+        // is not resident. Loading that map pulls the mesh in; the level is
+        // unloaded right after. LoadStreamLevel only takes FName/bool params,
+        // so there is no FSoftObjectPath layout to get wrong.
+        struct LatentInfo {
+            std::int32_t linkage;
+            std::int32_t uuid;
+            ue::FName exec_function;
+            ue::UObject* callback_target;
         };
-        struct ConvParams {
-            FStringParam in;
-            std::uint8_t soft_ptr[96];
-        } conv = {};
-        conv.in.data = kPath;
-        conv.in.num = conv.in.max = 59;
-        ue::UObject* kismet = ue::FindObjectByPath(
-            L"/Script/Engine.Default__KismetSystemLibrary");
-        if (kismet && ue::CallFunction(
-                          kismet, L"Conv_StringToSoftObjectReference", &conv)) {
-            struct ResolveParams {
-                std::uint8_t soft_ptr[96];
-                std::uint8_t tail[32];
-            } resolve = {};
-            memcpy(resolve.soft_ptr, conv.soft_ptr, sizeof(conv.soft_ptr));
-            if (ue::CallFunction(kismet, L"Conv_SoftObjectReferenceToObject",
-                                 &resolve)) {
-                // ReturnValue offset depends on the unknown TSoftObjectPtr
-                // size. Scan the zeroed region descending so a WeakPtr tail
-                // inside the soft ptr cannot be mistaken for the result.
-                for (std::size_t off = 56; off >= 24; off -= 8) {
-                    ue::UObject* cand =
-                        *reinterpret_cast<ue::UObject**>(resolve.soft_ptr + off);
-                    if (cand) {
-                        wanzhao = cand;
-                        SC_LOG("companion: soft-ref resolve -> %p (ret@%zu)",
-                               static_cast<void*>(wanzhao), off);
-                        break;
-                    }
-                }
-            } else {
-                SC_LOG("companion: Conv_SoftObjectReferenceToObject missing");
+        struct StreamParams {
+            ue::UObject* world_context;
+            ue::FName level_name;
+            bool make_visible;
+            bool block;
+            LatentInfo latent;
+        };
+        ue::UObject* world = ue::GetWorld();
+        ue::UObject* gs = ue::FindObjectByPath(
+            L"/Script/Engine.Default__GameplayStatics");
+        const wchar_t* kLevelNames[] = {
+            L"/Game/Characters/MainChar/W/Meshes/Orig/W_OrigLoader",
+            L"W_OrigLoader",
+        };
+        for (const wchar_t* lvl : kLevelNames) {
+            if (!world || !gs) break;
+            StreamParams sp = {};
+            sp.world_context = world;
+            ue::MakeFName(lvl, &sp.level_name);
+            sp.make_visible = true;
+            sp.block = true;
+            if (ue::CallFunction(gs, L"LoadStreamLevel", &sp)) {
+                wanzhao = ue::FindObjectByPath(kMeshPath);
+                SC_LOG("companion: LoadStreamLevel(%ls) mesh=%p", lvl,
+                       static_cast<void*>(wanzhao));
+                if (wanzhao) break;
             }
-        } else {
-            SC_LOG("companion: Conv_StringToSoftObjectReference missing");
+        }
+        if (world && gs) {
+            StreamParams un = {};
+            un.world_context = world;
+            ue::MakeFName(kLevelNames[0], &un.level_name);
+            un.make_visible = false;
+            un.block = true;
+            ue::CallFunction(gs, L"UnloadStreamLevel", &un);
         }
     }
     if (mesh_comp && wanzhao) {
