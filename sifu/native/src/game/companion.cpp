@@ -105,6 +105,26 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
     SetInvincible(pawn, true);
     SC_LOG("companion: invincibility ON");
 
+    // 挽昼 model: swap the clone's skeletal mesh to the female main char so the
+    // companion doesn't look like a player duplicate.
+    ue::UObject* mesh_comp = ue::GetSkeletalMeshComponent(pawn);
+    ue::UObject* wanzhao = ue::FindObjectByPath(
+        L"/Game/Characters/MainChar/W/Meshes/SK_W_MainChar_01.SK_W_MainChar_01");
+    if (mesh_comp && wanzhao) {
+        struct SetMeshParams {
+            ue::UObject* NewMesh;
+            bool bReinitPose;
+        } mp = {wanzhao, true};
+        if (ue::CallFunction(mesh_comp, L"SetSkeletalMesh", &mp)) {
+            SC_LOG("companion: mesh swapped to SK_W_MainChar_01 (wanzhao)");
+        } else {
+            SC_LOG("companion: SetSkeletalMesh did not dispatch");
+        }
+    } else {
+        SC_LOG("companion: mesh swap skipped (comp=%p asset=%p)",
+               static_cast<void*>(mesh_comp), static_cast<void*>(wanzhao));
+    }
+
     // Movement component only ticks once a controller exists; then stop the
     // brain so our drive is the only thing moving the body.
     struct Empty {
@@ -223,6 +243,7 @@ void DriveTo(ue::UObject* actor, const ue::FVector& target, const ue::FRotator& 
     const float dist = sqrtf(dx * dx + dy * dy);
 
     if (dist > 600.f || fabsf(dz) > 250.f) {
+        // Lost it (room transitions, falls): snap to target.
         TeleportActor(actor, target, rotation);
         RequestDirectMove(actor, ue::FVector{}, false);
         WritePresentationVelocity(g_ptargets, ue::FVector{});
@@ -231,26 +252,15 @@ void DriveTo(ue::UObject* actor, const ue::FVector& target, const ue::FRotator& 
         return;
     }
 
-    // Frame-rate-adjusted position correction (0.30 @60fps).
-    const float dt = hooks::FrameDeltaSeconds();
-    const float retained = powf(0.70f, dt * 60.f);
-    float alpha = 1.f - retained;
-    if (alpha < 0.f) alpha = 0.f;
-    if (alpha > 1.f) alpha = 1.f;
-    const ue::FVector corrected{current.X + dx * alpha, current.Y + dy * alpha,
-                                current.Z + dz * alpha};
+    // Natural chase: locomotion carries the body at a speed that scales with
+    // the gap (walk close, jog mid, run far). Per-frame corrected teleports
+    // looked glued; they stay as the snap fallback above only.
+    float speed = 0.f;
+    if (dist > 400.f) speed = 850.f;      // run band
+    else if (dist > 220.f) speed = 420.f; // jog band
+    else speed = 200.f;                   // walk band
 
-    // Presentation velocity = what the correction itself produces this frame.
-    ue::FVector pv{};
-    if (dt > 0.001f && dist > 35.f) {
-        pv = {(corrected.X - current.X) / dt, (corrected.Y - current.Y) / dt, 0.f};
-        const float speed = sqrtf(pv.X * pv.X + pv.Y * pv.Y);
-        if (speed > 1200.f) {
-            pv.X *= 1200.f / speed;
-            pv.Y *= 1200.f / speed;
-        }
-    }
-    TeleportActor(actor, corrected, rotation);
+    ue::FVector pv{dx / dist * speed, dy / dist * speed, 0.f};
     WritePresentationVelocity(g_ptargets, pv);
     SetPresentationVelocity(actor, pv);
     RequestDirectMove(actor, pv, false);
@@ -259,7 +269,7 @@ void DriveTo(ue::UObject* actor, const ue::FVector& target, const ue::FRotator& 
     // Command the speed band on change only (blend takes 0.3-1s; commanding
     // every frame restarts it every frame).
     static int last_band = -1;
-    const int band = BandForSpeed(sqrtf(pv.X * pv.X + pv.Y * pv.Y));
+    const int band = BandForSpeed(speed);
     if (band != last_band) {
         SetActorSpeedState(actor, band);
         last_band = band;
