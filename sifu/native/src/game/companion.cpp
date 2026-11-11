@@ -114,22 +114,54 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
         L"/Game/Characters/MainChar/W/Meshes/Orig/SK_W_Orig.SK_W_Orig";
     ue::UObject* wanzhao = ue::FindObjectByPath(kMeshPath);
     if (!wanzhao) {
-        // SK_W_Orig is only referenced by a tiny loader map in the pak, so it
-        // is not resident. Loading that map pulls the mesh in; the level is
-        // unloaded right after. LoadStreamLevel only takes FName/bool params,
-        // so there is no FSoftObjectPath layout to get wrong.
+        // Header dump (V_1.27_6703): TSoftObjectPtr is 0x28 = FSoftObjectPath
+        // {FName AssetPathName @0, FString SubPathString @8} + 16B tail
+        // (WeakPtr etc). ReturnValue lands at offset 0x28. Zero the tail.
+        static wchar_t kSubPath[] = L"SK_W_Orig";
+        struct LoadAssetParams {
+            ue::FName path;
+            const wchar_t* sub_data;
+            std::int32_t sub_num;
+            std::int32_t sub_max;
+            std::uint8_t tail[16];
+            ue::UObject* ReturnValue;
+        } lap = {};
+        ue::MakeFName(
+            L"/Game/Characters/MainChar/W/Meshes/Orig/SK_W_Orig", &lap.path);
+        lap.sub_data = kSubPath;
+        lap.sub_num = 10;
+        lap.sub_max = 10;
+        ue::UObject* kismet = ue::FindObjectByPath(
+            L"/Script/Engine.Default__KismetSystemLibrary");
+        if (kismet && ue::CallFunction(kismet, L"LoadAsset_Blocking", &lap)) {
+            wanzhao = lap.ReturnValue;
+            SC_LOG("companion: LoadAsset_Blocking -> %p",
+                   static_cast<void*>(wanzhao));
+        }
+    }
+    if (!wanzhao) {
+        // Fallback: the pak ships a tiny loader map whose SkeletalMeshActor
+        // references SK_W_Orig, so streaming it in makes the mesh resident.
         struct LatentInfo {
             std::int32_t linkage;
             std::int32_t uuid;
             ue::FName exec_function;
             ue::UObject* callback_target;
         };
-        struct StreamParams {
+        // LoadStreamLevel(World, FName, bMakeVisible, bShouldBlock, LatentInfo)
+        struct LoadStreamParams {
             ue::UObject* world_context;
             ue::FName level_name;
             bool make_visible;
             bool block;
             LatentInfo latent;
+        };
+        // UnloadStreamLevel(World, FName, LatentInfo, bShouldBlockOnUnload)
+        struct UnloadStreamParams {
+            ue::UObject* world_context;
+            ue::FName level_name;
+            LatentInfo latent;
+            bool block;
         };
         ue::UObject* world = ue::GetWorld();
         ue::UObject* gs = ue::FindObjectByPath(
@@ -140,7 +172,7 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
         };
         for (const wchar_t* lvl : kLevelNames) {
             if (!world || !gs) break;
-            StreamParams sp = {};
+            LoadStreamParams sp = {};
             sp.world_context = world;
             ue::MakeFName(lvl, &sp.level_name);
             sp.make_visible = true;
@@ -153,10 +185,9 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
             }
         }
         if (world && gs) {
-            StreamParams un = {};
+            UnloadStreamParams un = {};
             un.world_context = world;
             ue::MakeFName(kLevelNames[0], &un.level_name);
-            un.make_visible = false;
             un.block = true;
             ue::CallFunction(gs, L"UnloadStreamLevel", &un);
         }
