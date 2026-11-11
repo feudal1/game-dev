@@ -530,15 +530,17 @@ local function spawnCompanion(quiet)
     if not (playerPawn and playerPawn:IsValid()) then fail("no player pawn") return end
     local p = playerPawn:K2_GetActorLocation()
     -- Plan A: adopt a live enemy if the level has one right now.
-    local best, bestD = nil, math.huge
+    local best, bestD, seen = nil, math.huge, 0
     adoptIgnore = {}
     eachEnemy(function(o)
         adoptIgnore[o] = true
+        seen = seen + 1
         local q = pos(o)
         if not q then return end
         local d = (q.x - p.X) ^ 2 + (q.y - p.Y) ^ 2 + (q.z - p.Z) ^ 2
         if d < bestD then best, bestD = o, d end
     end)
+    log("enemies seen=" .. seen .. " best=" .. tostring(best and sName(best)))
     if best then
         adoptIgnore = nil
         companion = best
