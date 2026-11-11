@@ -48,6 +48,8 @@ local companionSpawner = nil
 local companionTuned = false
 local spawnDiagLogged = false
 local templateClassPath = nil
+local adoptIgnore = nil -- set of pre-existing enemies; new actor -> companion
+local adoptSince = 0
 local enemyTemplateClass = nil -- UClass captured from a live enemy
 local statHealthIndex = nil
 local statNameByIndex = {}     -- ECharacterStat value -> display name
@@ -524,32 +526,89 @@ local function spawnCompanion(quiet)
         log("spawn fail: " .. detail)
     end
     if not (playerPawn and playerPawn:IsValid()) then fail("no player pawn") return end
-    -- world:SpawnActor returns INVALID objects even for /Script/Engine.Actor in
-    -- this UE4SS build — spawning is dead here. Adopt a live enemy instead:
-    -- the game's own pipeline already gave it a valid body and a real brain.
     local p = playerPawn:K2_GetActorLocation()
+    -- Plan A: adopt a live enemy if the level has one right now.
     local best, bestD = nil, math.huge
+    adoptIgnore = {}
     eachEnemy(function(o)
+        adoptIgnore[o] = true
         local q = pos(o)
         if not q then return end
         local d = (q.x - p.X) ^ 2 + (q.y - p.Y) ^ 2 + (q.z - p.Z) ^ 2
         if d < bestD then best, bestD = o, d end
     end)
-    if not best then
-        fail("no live enemy to adopt")
+    if best then
+        adoptIgnore = nil
+        companion = best
+        pcall(function()
+            companion:K2_SetActorLocation({ X = p.X + 150.0, Y = p.Y, Z = p.Z }, false, nil, false)
+        end)
+        flipToAlly(companion)
+        applyMesh(companion)
+        pendingEvents[#pendingEvents + 1] = { type = "spawned" }
+        if not quiet then
+            lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = true, detail = "adopted enemy" }
+        end
+        log("companion adopted enemy: " .. sName(companion))
         return
     end
-    companion = best
-    pcall(function()
-        companion:K2_SetActorLocation({ X = p.X + 150.0, Y = p.Y, Z = p.Z }, false, nil, false)
-    end)
-    flipToAlly(companion)
-    applyMesh(companion)
-    pendingEvents[#pendingEvents + 1] = { type = "spawned" }
-    if not quiet then
-        lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = true, detail = "adopted enemy" }
+    -- No live enemy (safe room): try to MAKE one, then adopt whatever appears.
+    -- world:SpawnActor returns invalid objects in this UE4SS build, so:
+    --   1) console `summon` — CheatManagerEnablerMod enables cheats
+    --   2) arm a live AISpawner (hideout has one: the training dummy)
+    adoptSince = tickCount
+    local pc = FindFirstOf("PlayerController")
+    local cname = nil
+    pcall(function() cname = enemyTemplateClass and enemyTemplateClass:GetName() end)
+    if pc and cname then
+        local okS, errS = pcall(function() pc:ConsoleCommand("summon " .. cname) end)
+        log("console summon " .. cname .. " ok=" .. tostring(okS) .. " " .. tostring(errS))
+    else
+        log("console summon skipped pc=" .. tostring(pc ~= nil) .. " cname=" .. tostring(cname))
     end
-    log("companion adopted enemy: " .. sName(companion))
+    local spawner = findLiveSpawner()
+    if spawner then
+        log("arming live spawner " .. sName(spawner))
+        if enemyTemplateClass then pcall(function() spawner.m_SpawningClass = enemyTemplateClass end) end
+        if factionAlly ~= nil then pcall(function() spawner.m_eFaction = factionAlly end) end
+        log("calling BPF_WantsSpawn")
+        local okW, errW = pcall(function() spawner:BPF_WantsSpawn() end)
+        log("BPF_WantsSpawn ok=" .. tostring(okW) .. " " .. tostring(errW))
+    else
+        log("no live spawner either")
+        adoptIgnore = nil
+        fail("no enemy and no spawner")
+    end
+end
+
+-- After spawn attempts (summon/armed spawner), watch for a NEW enemy actor
+-- that wasn't in the pre-attempt snapshot and adopt it as the companion.
+local function pollForNewEnemy()
+    if not adoptIgnore then return end
+    if tickCount % 8 ~= 0 then return end -- ~1s cadence
+    if tickCount > (adoptSince or 0) + 80 then
+        adoptIgnore = nil
+        log("no fresh enemy appeared; giving up this round")
+        return
+    end
+    local found = nil
+    eachEnemy(function(o)
+        if not found and not adoptIgnore[o] then found = o end
+    end)
+    if found then
+        adoptIgnore = nil
+        companion = found
+        local p = playerPawn and playerPawn:K2_GetActorLocation()
+        if p then
+            pcall(function()
+                companion:K2_SetActorLocation({ X = p.X + 150.0, Y = p.Y, Z = p.Z }, false, nil, false)
+            end)
+        end
+        flipToAlly(companion)
+        applyMesh(companion)
+        pendingEvents[#pendingEvents + 1] = { type = "spawned" }
+        log("companion adopted fresh spawn: " .. sName(companion))
+    end
 end
 
 local function despawnCompanion()
@@ -857,6 +916,7 @@ local function gameTick()
             if enabled then autoSpawnAt = tickCount + RESPAWN_DELAY end
         end
     end
+    pollForNewEnemy()
     if enabled and not companion and not companionSpawner then
         if not autoSpawnAt then autoSpawnAt = tickCount + AUTO_SPAWN_DELAY end
         if tickCount >= autoSpawnAt then
