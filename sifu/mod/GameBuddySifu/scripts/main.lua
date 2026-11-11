@@ -259,23 +259,28 @@ local function eachEnemy(fn)
     if not gsObj then gsObj = StaticFindObject("/Script/Engine.Default__GameplayStatics") end
     local world = playerPawn and playerPawn:IsValid() and playerPawn:GetWorld()
     if not (actorUClass and gsObj and world) then return end
-    local ok, actors = pcall(function() return gsObj:GetAllActorsOfClass(world, actorUClass) end)
+    -- Character class only: enumerating ALL actors costs thousands of
+    -- marshalled calls per scan (visible hitch every 15s in real levels).
+    local ok, actors = pcall(function() return gsObj:GetAllActorsOfClass(world, charUClass) end)
     if not (ok and actors) then return end
     for _, o in pairs(actors) do
         if o and o:IsValid() and o ~= playerPawn and o ~= companion then
-            local ok2, isChar = pcall(function()
-                return (o:IsA(charUClass) or isFightingChar(o)) and not o:IsPlayerControlled()
-            end)
+            local ok2, isChar = pcall(function() return not o:IsPlayerControlled() end)
             if ok2 and isChar then fn(o) end
         end
     end
 end
 
+local cachedSpawner, spawnerCachedAt = nil, -9999
 local function findLiveSpawner()
+    if tickCount - spawnerCachedAt < 500 then return cachedSpawner end -- ~60s cache
+    spawnerCachedAt = tickCount
+    cachedSpawner = nil
     for _, s in pairs(FindAllOf("AISpawner") or {}) do
-        if s:IsValid() then return s end
+        local okV, valid = pcall(function() return s:IsValid() end)
+        if okV and valid then cachedSpawner = s break end
     end
-    return nil
+    return cachedSpawner
 end
 
 -- ---------- stats / state readers ----------
@@ -629,7 +634,7 @@ end
 -- that wasn't in the pre-attempt snapshot and adopt it as the companion.
 local function pollForNewEnemy()
     if not adoptIgnore then return end
-    if tickCount % 8 ~= 0 then return end -- ~1s cadence
+    if tickCount % 16 ~= 0 then return end -- ~2s cadence
     if tickCount > (adoptSince or 0) + 80 then
         adoptIgnore = nil
         log("no fresh enemy appeared; giving up this round")
