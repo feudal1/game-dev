@@ -285,10 +285,23 @@ local function statValue(stats, idx)
     return nil
 end
 
+local function healthComp(actor)
+    -- Real vitals live on UCharacterHealthComponent (fHealth/fMaxHealth,
+    -- IsDead/IsDown) — per SifuCoop source. ECharacterStat is XP/age, not HP.
+    return findComponent(actor, "CharacterHealthComponent")
+end
+
 local function healthOf(actor)
-    if not statHealthIndex then return nil end
-    local stats = statComp(actor)
-    return stats and statValue(stats, statHealthIndex) or nil
+    local hc = actor and healthComp(actor)
+    if hc then
+        local ok, v = pcall(function() return hc.fHealth end)
+        if ok and type(v) == "number" then return v end
+    end
+    if statHealthIndex then
+        local stats = statComp(actor)
+        return stats and statValue(stats, statHealthIndex) or nil
+    end
+    return nil
 end
 
 local function probeStats(actor)
@@ -327,12 +340,22 @@ end
 
 -- ---------- companion tuning: invincible + zero damage ----------
 
+local invincibleLogged = false
 local function tuneCompanion()
     if not (companion and companion:IsValid()) then return end
+    -- Native invincibility flag (SifuCoop: AFightingCharacter::BPF_SetInvincibility)
+    local okI, errI = pcall(function() companion:BPF_SetInvincibility(true) end)
+    if not invincibleLogged then
+        invincibleLogged = true
+        log("BPF_SetInvincibility ok=" .. tostring(okI) .. " " .. tostring(errI))
+    end
     if statHealthIndex then
         local hp = healthOf(companion)
         if not hp or hp < INVINCIBLE_HP then setStat(companion, statHealthIndex, INVINCIBLE_HP) end
     end
+    -- Belt&braces health top-up via the real health component.
+    local hc = healthComp(companion)
+    if hc then pcall(function() if hc.fHealth and hc.fMaxHealth then hc.fHealth = hc.fMaxHealth end end) end
     if not companionTuned then
         companionTuned = true
         local zeroed = {}
@@ -385,6 +408,17 @@ local function captureTemplates()
 end
 
 local function flipToAlly(pawn)
+    -- Three-layer alliance: faction id on the character, social relationship
+    -- component, and the AI fighting brain's friendly switch (SifuCoop names).
+    if factionAlly ~= nil then
+        local okF, errF = pcall(function() pawn:BPF_SetFaction(factionAlly) end)
+        log("BPF_SetFaction(" .. tostring(factionAlly) .. ") ok=" .. tostring(okF) .. " " .. tostring(errF))
+    end
+    local social = findComponent(pawn, "SocialComponent")
+    if social then
+        local okS, errS = pcall(function() social:SetRelationship(playerPawn, 0) end)
+        log("SocialComponent:SetRelationship ok=" .. tostring(okS) .. " " .. tostring(errS))
+    end
     local comp = findComponent(pawn, CLS_FIGHTING_COMP)
     if comp then
         local ok, err = pcall(function() comp:BPF_SwitchToFriendly(false) end)
