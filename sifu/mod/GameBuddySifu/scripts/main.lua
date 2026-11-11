@@ -411,16 +411,19 @@ local function flipToAlly(pawn)
     -- Three-layer alliance: faction id on the character, social relationship
     -- component, and the AI fighting brain's friendly switch (SifuCoop names).
     if factionAlly ~= nil then
+        log("calling BPF_SetFaction")
         local okF, errF = pcall(function() pawn:BPF_SetFaction(factionAlly) end)
         log("BPF_SetFaction(" .. tostring(factionAlly) .. ") ok=" .. tostring(okF) .. " " .. tostring(errF))
     end
     local social = findComponent(pawn, "SocialComponent")
     if social then
+        log("calling SetRelationship")
         local okS, errS = pcall(function() social:SetRelationship(playerPawn, 0) end)
         log("SocialComponent:SetRelationship ok=" .. tostring(okS) .. " " .. tostring(errS))
     end
     local comp = findComponent(pawn, CLS_FIGHTING_COMP)
     if comp then
+        log("calling BPF_SwitchToFriendly")
         local ok, err = pcall(function() comp:BPF_SwitchToFriendly(false) end)
         log("BPF_SwitchToFriendly ok=" .. tostring(ok) .. " " .. tostring(err))
         return ok
@@ -572,8 +575,13 @@ local function spawnCompanion(quiet)
     end
 end
 
+local spawnPollLogged = false
+local nextSpawnPollAt = 0
 local function pollSpawner()
     if companion or not (companionSpawner and companionSpawner:IsValid()) then return end
+    if tickCount < nextSpawnPollAt then return end -- ~2s cadence; BPF may be expensive
+    nextSpawnPollAt = tickCount + 16
+    if not spawnPollLogged then spawnPollLogged = true log("polling BPF_GetSpawnedAI") end
     local ok, pawn = pcall(function() return companionSpawner:BPF_GetSpawnedAI() end)
     if ok and pawn and pawn:IsValid() then
         companion = pawn
