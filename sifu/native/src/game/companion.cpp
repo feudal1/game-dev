@@ -105,18 +105,38 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
     SetInvincible(pawn, true);
     SC_LOG("companion: invincibility ON");
 
-    // 挽昼 model: swap the clone's skeletal mesh to the female main char so the
-    // companion doesn't look like a player duplicate.
+    // Companion gets its own mesh (SK_W_Orig, a second asset sharing the same
+    // Base_skeleton) so player and companion keep different models even when a
+    // mod pak replaces SK_W_MainChar_01 globally. The asset is not referenced by
+    // anything at runtime, so load it explicitly if it is not resident yet.
     ue::UObject* mesh_comp = ue::GetSkeletalMeshComponent(pawn);
-    ue::UObject* wanzhao = ue::FindObjectByPath(
-        L"/Game/Characters/MainChar/W/Meshes/SK_W_MainChar_01.SK_W_MainChar_01");
+    const wchar_t* kMeshPath =
+        L"/Game/Characters/MainChar/W/Meshes/Orig/SK_W_Orig.SK_W_Orig";
+    ue::UObject* wanzhao = ue::FindObjectByPath(kMeshPath);
+    if (!wanzhao) {
+        struct LoadAssetParams {
+            ue::FName path;
+            void* sub_data;
+            std::int32_t sub_num;
+            std::int32_t sub_max;
+            ue::UObject* ReturnValue;
+        } lap = {};
+        ue::MakeFName(kMeshPath, &lap.path);
+        ue::UObject* kismet = ue::FindObjectByPath(
+            L"/Script/Engine.Default__KismetSystemLibrary");
+        if (kismet && ue::CallFunction(kismet, L"LoadAsset_Blocking", &lap)) {
+            wanzhao = lap.ReturnValue;
+            SC_LOG("companion: LoadAsset_Blocking -> %p",
+                   static_cast<void*>(wanzhao));
+        }
+    }
     if (mesh_comp && wanzhao) {
         struct SetMeshParams {
             ue::UObject* NewMesh;
             bool bReinitPose;
         } mp = {wanzhao, true};
         if (ue::CallFunction(mesh_comp, L"SetSkeletalMesh", &mp)) {
-            SC_LOG("companion: mesh swapped to SK_W_MainChar_01 (wanzhao)");
+            SC_LOG("companion: mesh swapped to SK_W_Orig (wanzhao)");
         } else {
             SC_LOG("companion: SetSkeletalMesh did not dispatch");
         }
