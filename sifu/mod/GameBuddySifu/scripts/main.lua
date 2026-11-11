@@ -51,6 +51,7 @@ local templateClassPath = nil
 local adoptIgnore = nil -- set of pre-existing enemies; new actor -> companion
 local adoptSince = 0
 local playerClassForClone = nil -- playerPawn:GetClass(), for clone detection
+local secondController = nil -- GameplayStatics:CreatePlayer result (SifuCoop path)
 local enemyTemplateClass = nil -- UClass captured from a live enemy
 local statHealthIndex = nil
 local statNameByIndex = {}     -- ECharacterStat value -> display name
@@ -602,6 +603,28 @@ local function spawnCompanion(quiet)
         end
     end
     local pc = FindFirstOf("PlayerController")
+    -- SifuCoop's PROVEN route on this exact build: GameplayStatics:CreatePlayer
+    -- makes a real second PlayerController + a full BP_FightingPlayer_C body.
+    -- (real_second_player=1 in the PVP pack). gs: must be the CDO
+    -- (Default__GameplayStatics) — earlier gs:* "function:" errors were from
+    -- calling on the wrong object or functions this build lacks.
+    if not secondController then
+        local gs = gsObj or StaticFindObject("/Script/Engine.Default__GameplayStatics")
+        if gs then
+            pcall(function() gs:SetForceDisableSplitscreen(playerPawn, true) end)
+            log("calling gs:CreatePlayer(world, 1, true)")
+            local okCP, pc2 = pcall(function() return gs:CreatePlayer(playerPawn, 1, true) end)
+            log("CreatePlayer ok=" .. tostring(okCP) .. " pc2=" .. tostring(pc2))
+            if okCP and pc2 then
+                local okV, valid = pcall(function() return pc2:IsValid() end)
+                if okV and valid then
+                    secondController = pc2
+                else
+                    log("CreatePlayer returned invalid controller")
+                end
+            end
+        end
+    end
     if pc and cname then
         local okS, errS = pcall(function() pc:ConsoleCommand("summon " .. cname) end)
         log("console summon " .. cname .. " ok=" .. tostring(okS) .. " " .. tostring(errS))
@@ -646,6 +669,13 @@ local function pollForNewEnemy()
         return
     end
     local found = nil
+    if secondController then
+        local okP, pawn2 = pcall(function() return secondController:K2_GetPawn() end)
+        if okP and pawn2 then
+            local okV, valid = pcall(function() return pawn2:IsValid() end)
+            if okV and valid and pawn2 ~= playerPawn then found = pawn2 end
+        end
+    end
     eachEnemy(function(o)
         if not found and not adoptIgnore[o] then found = o end
     end)
