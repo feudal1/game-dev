@@ -50,6 +50,7 @@ local spawnDiagLogged = false
 local templateClassPath = nil
 local adoptIgnore = nil -- set of pre-existing enemies; new actor -> companion
 local adoptSince = 0
+local playerClassForClone = nil -- playerPawn:GetClass(), for clone detection
 local enemyTemplateClass = nil -- UClass captured from a live enemy
 local statHealthIndex = nil
 local statNameByIndex = {}     -- ECharacterStat value -> display name
@@ -64,8 +65,7 @@ local lastAimPoint = nil       -- FVector table, for logging/shoot origin check
 local lastAimTarget = nil      -- AActor under the dot right now
 local aimLogged = false
 local drawLogged = false
-local rtLogged = false
-local enabled = true
+local rtLogged = falselocal enabled = true
 local autoSpawnAt = nil
 local settleAt = nil          -- post-pawn quiet period (no scans/loads while level streams)
 local initStage = 0           -- staged post-settle init (one risky call per tick)
@@ -148,9 +148,6 @@ end
 -- ---------- runtime discovery helpers (game thread only) ----------
 
 local function sName(o)
-    if not o then return "nil" end
-    local okV, valid = pcall(function() return o:IsValid() end)
-    if not (okV and valid) then return tostring(o) end
     local ok, n = pcall(function() return o:GetFullName() end)
     return ok and n or tostring(o)
 end
@@ -201,14 +198,7 @@ local function findComponent(owner, classShortName)
     -- (others can hard-AV on a null this). Gate with it before anything else.
     if not owner then return nil end
     local byClass = compByOwner[owner]
-    local cached = byClass and byClass[classShortName]
-    if cached then
-        -- Cached components die with their owner (level unload / actor death);
-        -- a dead wrapper has a null remote ptr and any member call on it AVs.
-        local okV, valid = pcall(function() return cached:IsValid() end)
-        if okV and valid then return cached end
-        byClass[classShortName] = nil
-    end
+    if byClass and byClass[classShortName] then return byClass[classShortName] end
     for _, c in pairs(FindAllOf(classShortName) or {}) do
         local okV, valid = pcall(function() return c:IsValid() end)
         if okV and valid then
@@ -255,13 +245,8 @@ local function findPlayer()
     local found = nil
     ForEachUObject(function(o)
         if found then return end
-        local okV, valid = pcall(function() return o:IsValid() end)
-        if not (okV and valid) then return end
-        -- Half-constructed objects pass IsValid but can AV on real engine
-        -- calls; IsA is the cheapest type gate, run it before anything else.
-        if not isRealCharacter(o) then return end
         local ok, isp = pcall(function() return o:IsPlayerControlled() end)
-        if ok and isp then found = o end
+        if ok and isp and o:IsValid() and isRealCharacter(o) then found = o end
     end)
     return found
 end
@@ -416,12 +401,12 @@ local function captureTemplates()
     if spawner then
         pcall(function()
             if not enemyTemplateClass and spawner.m_SpawningClass then
-                enemyTemplateClass = spawner.m_SpawningClass
+                local sc = spawner.m_SpawningClass
+                if sc and sc:GetAddress() ~= 0 then enemyTemplateClass = sc end
             end
         end)
         pcall(function()
-            if factionAlly == nil and playerPawn and playerPawn:IsValid()
-                and playerPawn.m_eFaction ~= nil then
+            if factionAlly == nil and playerPawn and playerPawn.m_eFaction ~= nil then
                 factionAlly = playerPawn.m_eFaction
             end
         end)
@@ -449,7 +434,7 @@ local function flipToAlly(pawn)
         log("BPF_SetFaction(" .. tostring(factionAlly) .. ") ok=" .. tostring(okF) .. " " .. tostring(errF))
     end
     local social = findComponent(pawn, "SocialComponent")
-    if social and playerPawn and playerPawn:IsValid() then
+    if social then
         log("calling SetRelationship")
         local okS, errS = pcall(function() social:SetRelationship(playerPawn, 0) end)
         log("SocialComponent:SetRelationship ok=" .. tostring(okS) .. " " .. tostring(errS))
@@ -569,42 +554,42 @@ local function spawnCompanion(quiet)
         log("companion adopted enemy: " .. sName(companion))
         return
     end
-    -- No live enemy (safe room): try to MAKE one, then adopt whatever appears.
-    -- Routes: console summon (cheats on) -> live AISpawner -> world:SpawnActor
-    -- at elevated positions (EVRIMA docs: ground collision returns a nullptr
-    -- wrapper -> invalid; spawn ABOVE the player where nothing can collide).
+    -- No live enemy (safe room): spawn a PLAYER CLONE — SifuCoop's proven
+    -- route (SpawnPlayerClone). enemyTemplateClass is a nullptr here anyway
+    -- (hideout spawner's m_SpawningClass is empty). GetAddress()/IsValid() are
+    -- the only member calls safe on a nullptr wrapper; everything else AVs.
     adoptSince = tickCount
-    local world = playerPawn:GetWorld()
-    if world and enemyTemplateClass then
-        for _, dz in ipairs({ 5000, 500, 200 }) do
-            local okT, a = pcall(function()
-                return world:SpawnActor(enemyTemplateClass,
-                    { X = p.X, Y = p.Y, Z = p.Z + dz },
-                    { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 })
-            end)
-            local valid, addr = false, 0
-            if okT and a then
-                pcall(function() valid = a:IsValid() end)
-                pcall(function() addr = a:GetAddress() end)
-            end
-            log("world:SpawnActor z+" .. dz .. " ok=" .. tostring(okT)
-                .. " valid=" .. tostring(valid) .. " addr=" .. tostring(addr))
-            if valid then
-                companion = a
-                pcall(function()
-                    companion:K2_SetActorLocation({ X = p.X + 150.0, Y = p.Y, Z = p.Z }, false, nil, false)
-                end)
-                flipToAlly(companion)
-                applyMesh(companion)
-                pendingEvents[#pendingEvents + 1] = { type = "spawned" }
-                log("companion spawned airborne: " .. sName(companion))
-                return
+    local playerCls = playerClassForClone
+    if not playerCls then
+        pcall(function()
+            local c = playerPawn:GetClass()
+            if c and c:GetAddress() ~= 0 then playerCls = c end
+        end)
+        playerClassForClone = playerCls
+    end
+    -- Resolve a class name string for `summon` (probe getters on the VALID
+    -- player class once — the nullptr template crashed here before).
+    local cname = nil
+    if playerCls then
+        for _, g in ipairs({ "GetName", "GetFullName", "GetPathName" }) do
+            local okG, v = pcall(function() return playerCls[g](playerCls) end)
+            if okG and v then
+                if type(v) ~= "string" then
+                    local okS, s = pcall(function() return v:ToString() end)
+                    v = okS and s or nil
+                end
+                if v then
+                    cname = tostring(v):gsub("^%S+%s+", ""):gsub(".*[./]", "")
+                    if not spawnDiagLogged then
+                        spawnDiagLogged = true
+                        log("class getter " .. g .. " -> " .. tostring(v) .. " (cname=" .. cname .. ")")
+                    end
+                    break
+                end
             end
         end
     end
     local pc = FindFirstOf("PlayerController")
-    local cname = nil
-    pcall(function() cname = enemyTemplateClass and enemyTemplateClass:GetName() end)
     if pc and cname then
         local okS, errS = pcall(function() pc:ConsoleCommand("summon " .. cname) end)
         log("console summon " .. cname .. " ok=" .. tostring(okS) .. " " .. tostring(errS))
@@ -614,43 +599,18 @@ local function spawnCompanion(quiet)
     local spawner = findLiveSpawner()
     if spawner then
         log("arming live spawner " .. sName(spawner))
-        if not spawnFnsLogged then
-            spawnFnsLogged = true
-            -- Probe which member names resolve to callable functions vs
-            -- opaque userdata on a REAL spawner, and which class-name getter
-            -- works (GetName/GetFullName both returned nil on the UClass).
-            local names = {
-                "BPF_WantsSpawn", "BPF_GetSpawnedAI", "BPF_SpawnAI",
-                "BPF_TriggerSpawn", "BPF_ForceSpawn", "BPF_SpawnNow",
-                "BPF_UnSpawnAIDelayed", "BPF_IsSpawned", "BPF_RequestSpawn",
-                "SpawnAI", "m_SpawningClass", "m_eFaction",
-            }
-            local parts = {}
-            for _, n in ipairs(names) do
-                local okT, t = pcall(function() return type(spawner[n]) end)
-                parts[#parts + 1] = n .. "=" .. (okT and t or "?")
-            end
-            log("spawner fns: " .. table.concat(parts, " "))
-            local cls = enemyTemplateClass
-            local gn = {}
-            for _, g in ipairs({ "GetName", "GetFullName", "GetPathName", "GetFName" }) do
-                local okG, v = pcall(function()
-                    local r = cls[g](cls)
-                    return type(r) == "table" and (r.ToString and r:ToString() or "?") or r
-                end)
-                gn[#gn + 1] = g .. "=" .. tostring(okG and v or ("ERR " .. tostring(v)))
-            end
-            log("class name getters: " .. table.concat(gn, " "))
+        if playerCls then
+            local okSet, errSet = pcall(function() spawner.m_SpawningClass = playerCls end)
+            log("set m_SpawningClass=playerCls ok=" .. tostring(okSet) .. " " .. tostring(errSet))
         end
-        if enemyTemplateClass then pcall(function() spawner.m_SpawningClass = enemyTemplateClass end) end
         if factionAlly ~= nil then pcall(function() spawner.m_eFaction = factionAlly end) end
         log("calling BPF_WantsSpawn")
         local okW, errW = pcall(function() spawner:BPF_WantsSpawn() end)
         log("BPF_WantsSpawn ok=" .. tostring(okW) .. " " .. tostring(errW))
-        -- If there is an explicit spawn trigger, fire it too.
-        for _, n in ipairs({ "BPF_SpawnAI", "BPF_TriggerSpawn", "BPF_ForceSpawn", "BPF_SpawnNow", "BPF_RequestSpawn" }) do
+        -- Fire every spawn-trigger-looking UFunction that exists.
+        for _, n in ipairs({ "BPF_SpawnAI", "BPF_TriggerSpawn", "BPF_ForceSpawn", "BPF_SpawnNow", "BPF_RequestSpawn", "SpawnAI" }) do
             local okT, t = pcall(function() return type(spawner[n]) end)
-            if okT and t == "function" then
+            if okT and t ~= "nil" then
                 log("calling " .. n)
                 local okS, errS = pcall(function() return spawner[n](spawner) end)
                 log(n .. " ok=" .. tostring(okS) .. " " .. tostring(errS))
@@ -677,10 +637,27 @@ local function pollForNewEnemy()
     eachEnemy(function(o)
         if not found and not adoptIgnore[o] then found = o end
     end)
+    if not found and playerClassForClone then
+        -- A spawned player clone is NOT an "enemy" — eachEnemy's filter drops
+        -- it. Scan actors for a second instance of the player's class.
+        local gs = gsObj or StaticFindObject("/Script/Engine.Default__GameplayStatics")
+        local w = playerPawn and playerPawn:IsValid() and playerPawn:GetWorld()
+        if gs and w then
+            local okA, actors = pcall(function() return gs:GetAllActorsOfClass(w, playerClassForClone) end)
+            if okA and actors then
+                for _, o in pairs(actors) do
+                    if o ~= playerPawn and not adoptIgnore[o] and not found then
+                        local okV, valid = pcall(function() return o:IsValid() end)
+                        if okV and valid then found = o end
+                    end
+                end
+            end
+        end
+    end
     if found then
         adoptIgnore = nil
         companion = found
-        local p = playerPawn and playerPawn:IsValid() and playerPawn:K2_GetActorLocation()
+        local p = playerPawn and playerPawn:K2_GetActorLocation()
         if p then
             pcall(function()
                 companion:K2_SetActorLocation({ X = p.X + 150.0, Y = p.Y, Z = p.Z }, false, nil, false)
@@ -735,7 +712,7 @@ function handlers.dismiss() enabled = false despawnCompanion() return { ok = tru
 function handlers.spawn() enabled = true spawnCompanion() return { ok = true } end
 function handlers.recall()
     enabled = true
-    if companion and companion:IsValid() and playerPawn and playerPawn:IsValid() then
+    if companion and companion:IsValid() and playerPawn then
         local p = playerPawn:K2_GetActorLocation()
         pcall(function() companion:K2_SetActorLocation({ X = p.X + 120.0, Y = p.Y, Z = p.Z }, false, nil, false) end)
         mode = "follow"
@@ -783,7 +760,7 @@ local function applyCommand(c)
 end
 
 local function followStep()
-    if not (companion and companion:IsValid() and playerPawn and playerPawn:IsValid()) then return end
+    if not (companion and companion:IsValid() and playerPawn) then return end
     local okP, p = pcall(function() return playerPawn:K2_GetActorLocation() end)
     local okQ, q = pcall(function() return companion:K2_GetActorLocation() end)
     if not (okP and okQ and p and q) then return end
@@ -799,8 +776,6 @@ local function followStep()
     moveReissueAt = tickCount + 12 -- ~1.5s at ~120ms ticks
     local okC, ctrl = pcall(function() return companion.Controller end)
     if not (okC and ctrl) then return end
-    local okV, cvalid = pcall(function() return ctrl:IsValid() end)
-    if not (okV and cvalid) then return end
     if mode == "stop" then
         pcall(function() ctrl:StopMovement() end)
     elseif mode == "follow" and dist > 300 then
@@ -840,8 +815,7 @@ local function aimStep()
     if not gsObj then gsObj = StaticFindObject("/Script/Engine.Default__GameplayStatics") end
     local ksl = kslObj
     if not ksl then return end
-    local world = gsObj and gsObj:GetWorld()
-        or (playerPawn and playerPawn:IsValid() and playerPawn:GetWorld())
+    local world = gsObj and gsObj:GetWorld() or (playerPawn and playerPawn:GetWorld())
     local stop = { X = loc.X + fwd.X * SHOT_RANGE, Y = loc.Y + fwd.Y * SHOT_RANGE, Z = loc.Z + fwd.Z * SHOT_RANGE }
     lastAimTarget = nil
     local point = { X = loc.X + fwd.X * 1500.0, Y = loc.Y + fwd.Y * 1500.0, Z = loc.Z + fwd.Z * 1500.0 }
