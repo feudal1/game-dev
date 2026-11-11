@@ -226,16 +226,25 @@ local function findPlayer()
     return found
 end
 
+local actorUClass = nil
 local function eachEnemy(fn)
-    ForEachUObject(function(o)
-        if not o:IsValid() then return end
-        if o == playerPawn or o == companion then return end
-        local ok, isChar = pcall(function()
-            return (o:IsA("Character") or o:IsA("/Script/Engine.Character") or isFightingChar(o))
-                and not o:IsPlayerControlled()
-        end)
-        if ok and isChar then fn(o) end
-    end)
+    -- GetAllActorsOfClass is engine-native (no GUObjectArray walk by UE4SS —
+    -- ForEachUObject deadlocked the game thread here).
+    if not actorUClass then actorUClass = StaticFindObject("/Script/Engine.Actor") end
+    if not charUClass then charUClass = StaticFindObject("/Script/Engine.Character") end
+    if not gsObj then gsObj = StaticFindObject("/Script/Engine.Default__GameplayStatics") end
+    local world = playerPawn and playerPawn:IsValid() and playerPawn:GetWorld()
+    if not (actorUClass and gsObj and world) then return end
+    local ok, actors = pcall(function() return gsObj:GetAllActorsOfClass(world, actorUClass) end)
+    if not (ok and actors) then return end
+    for _, o in pairs(actors) do
+        if o and o:IsValid() and o ~= playerPawn and o ~= companion then
+            local ok2, isChar = pcall(function()
+                return (o:IsA(charUClass) or isFightingChar(o)) and not o:IsPlayerControlled()
+            end)
+            if ok2 and isChar then fn(o) end
+        end
+    end
 end
 
 local function findLiveSpawner()
