@@ -139,32 +139,36 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
                    static_cast<void*>(male_mesh));
         }
     }
-    if (male_mesh) {
+    if (male_mesh && mesh_comp) {
         // Swap every USkeletalMeshComponent on the pawn: Sifu characters use
         // several (body/head/outfit), and GetComponentByClass only returns
-        // the first -- the visible one may be another. AActor::
-        // InstanceComponents is a TArray<UActorComponent*> at +0x278 per the
-        // V_1.27_6703 header dump.
-        struct FCompArray {
+        // the first -- the visible one may be another. Use the engine's own
+        // K2_GetComponentsByClass (AActor UFUNCTION) to enumerate them; the
+        // TSubclassOf param is just the class object, which we take from the
+        // component we already hold (UObject::ClassPrivate at +0x10).
+        struct CompArray {
             ue::UObject** data;
             std::int32_t num;
             std::int32_t max;
         };
-        auto* comps = reinterpret_cast<FCompArray*>(
-            reinterpret_cast<char*>(pawn) + 0x278);
+        struct GetCompsParams {
+            void* ComponentClass;
+            CompArray ReturnValue;
+        } gcp = {};
+        gcp.ComponentClass =
+            *reinterpret_cast<void**>(reinterpret_cast<char*>(mesh_comp) + 0x10);
         struct SetMeshParams {
             ue::UObject* NewMesh;
             bool bReinitPose;
         } mp = {male_mesh, true};
         int swapped = 0;
-        if (comps->data && comps->num > 0 && comps->num < 256) {
-            for (std::int32_t i = 0; i < comps->num; ++i) {
-                ue::UObject* comp = comps->data[i];
+        if (ue::CallFunction(pawn, L"K2_GetComponentsByClass", &gcp)) {
+            SC_LOG("companion: K2_GetComponentsByClass -> %d components",
+                   gcp.ReturnValue.num);
+            for (std::int32_t i = 0;
+                 gcp.ReturnValue.data && i < gcp.ReturnValue.num; ++i) {
+                ue::UObject* comp = gcp.ReturnValue.data[i];
                 if (!comp) continue;
-                char class_path[256] = {};
-                ue::GetObjectClassPathName(comp, class_path,
-                                           sizeof(class_path));
-                if (!strstr(class_path, "SkeletalMeshComponent")) continue;
                 char comp_name[160] = {};
                 ue::GetObjectPathName(comp, comp_name, sizeof(comp_name));
                 if (ue::CallFunction(comp, L"SetSkeletalMesh", &mp)) {
@@ -175,6 +179,8 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
                            comp_name);
                 }
             }
+        } else {
+            SC_LOG("companion: K2_GetComponentsByClass did not dispatch");
         }
         SC_LOG("companion: mesh swap done, %d components", swapped);
     } else {
