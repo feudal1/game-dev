@@ -553,10 +553,38 @@ local function spawnCompanion(quiet)
         return
     end
     -- No live enemy (safe room): try to MAKE one, then adopt whatever appears.
-    -- world:SpawnActor returns invalid objects in this UE4SS build, so:
-    --   1) console `summon` — CheatManagerEnablerMod enables cheats
-    --   2) arm a live AISpawner (hideout has one: the training dummy)
+    -- Routes: console summon (cheats on) -> live AISpawner -> world:SpawnActor
+    -- at elevated positions (EVRIMA docs: ground collision returns a nullptr
+    -- wrapper -> invalid; spawn ABOVE the player where nothing can collide).
     adoptSince = tickCount
+    local world = playerPawn:GetWorld()
+    if world and enemyTemplateClass then
+        for _, dz in ipairs({ 5000, 500, 200 }) do
+            local okT, a = pcall(function()
+                return world:SpawnActor(enemyTemplateClass,
+                    { X = p.X, Y = p.Y, Z = p.Z + dz },
+                    { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 })
+            end)
+            local valid, addr = false, 0
+            if okT and a then
+                pcall(function() valid = a:IsValid() end)
+                pcall(function() addr = a:GetAddress() end)
+            end
+            log("world:SpawnActor z+" .. dz .. " ok=" .. tostring(okT)
+                .. " valid=" .. tostring(valid) .. " addr=" .. tostring(addr))
+            if valid then
+                companion = a
+                pcall(function()
+                    companion:K2_SetActorLocation({ X = p.X + 150.0, Y = p.Y, Z = p.Z }, false, nil, false)
+                end)
+                flipToAlly(companion)
+                applyMesh(companion)
+                pendingEvents[#pendingEvents + 1] = { type = "spawned" }
+                log("companion spawned airborne: " .. sName(companion))
+                return
+            end
+        end
+    end
     local pc = FindFirstOf("PlayerController")
     local cname = nil
     pcall(function() cname = enemyTemplateClass and enemyTemplateClass:GetName() end)
@@ -569,11 +597,48 @@ local function spawnCompanion(quiet)
     local spawner = findLiveSpawner()
     if spawner then
         log("arming live spawner " .. sName(spawner))
+        if not spawnFnsLogged then
+            spawnFnsLogged = true
+            -- Probe which member names resolve to callable functions vs
+            -- opaque userdata on a REAL spawner, and which class-name getter
+            -- works (GetName/GetFullName both returned nil on the UClass).
+            local names = {
+                "BPF_WantsSpawn", "BPF_GetSpawnedAI", "BPF_SpawnAI",
+                "BPF_TriggerSpawn", "BPF_ForceSpawn", "BPF_SpawnNow",
+                "BPF_UnSpawnAIDelayed", "BPF_IsSpawned", "BPF_RequestSpawn",
+                "SpawnAI", "m_SpawningClass", "m_eFaction",
+            }
+            local parts = {}
+            for _, n in ipairs(names) do
+                local okT, t = pcall(function() return type(spawner[n]) end)
+                parts[#parts + 1] = n .. "=" .. (okT and t or "?")
+            end
+            log("spawner fns: " .. table.concat(parts, " "))
+            local cls = enemyTemplateClass
+            local gn = {}
+            for _, g in ipairs({ "GetName", "GetFullName", "GetPathName", "GetFName" }) do
+                local okG, v = pcall(function()
+                    local r = cls[g](cls)
+                    return type(r) == "table" and (r.ToString and r:ToString() or "?") or r
+                end)
+                gn[#gn + 1] = g .. "=" .. tostring(okG and v or ("ERR " .. tostring(v)))
+            end
+            log("class name getters: " .. table.concat(gn, " "))
+        end
         if enemyTemplateClass then pcall(function() spawner.m_SpawningClass = enemyTemplateClass end) end
         if factionAlly ~= nil then pcall(function() spawner.m_eFaction = factionAlly end) end
         log("calling BPF_WantsSpawn")
         local okW, errW = pcall(function() spawner:BPF_WantsSpawn() end)
         log("BPF_WantsSpawn ok=" .. tostring(okW) .. " " .. tostring(errW))
+        -- If there is an explicit spawn trigger, fire it too.
+        for _, n in ipairs({ "BPF_SpawnAI", "BPF_TriggerSpawn", "BPF_ForceSpawn", "BPF_SpawnNow", "BPF_RequestSpawn" }) do
+            local okT, t = pcall(function() return type(spawner[n]) end)
+            if okT and t == "function" then
+                log("calling " .. n)
+                local okS, errS = pcall(function() return spawner[n](spawner) end)
+                log(n .. " ok=" .. tostring(okS) .. " " .. tostring(errS))
+            end
+        end
     else
         log("no live spawner either")
         adoptIgnore = nil
