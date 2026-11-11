@@ -200,10 +200,11 @@ local function findPlayer()
         local pc = FindFirstOf(pcName)
         if pc and pc:IsValid() and pc.Pawn and pc.Pawn:IsValid() then return pc.Pawn end
     end
-    -- Expensive fallback (runs only when the controller path fails and at most
-    -- every ~2s): scan all live objects for a player-controlled pawn.
+    -- Expensive fallback (only when the controller path fails): a full
+    -- GUObjectArray scan takes seconds on the game thread, so cap it at one
+    -- scan per ~60s or menus/loading will freeze solid.
     if tickCount < nextPlayerScanAt then return nil end
-    nextPlayerScanAt = tickCount + 16
+    nextPlayerScanAt = tickCount + 480
     local found = nil
     ForEachUObject(function(o)
         if found then return end
@@ -318,13 +319,17 @@ end
 
 -- ---------- companion lifecycle ----------
 
+local nextTemplateScanAt = 0
 local function captureTemplates()
-    if not enemyTemplateClass then
+    -- Object scans are heavy; cache results and rescan at most every ~10s.
+    local allowScan = tickCount >= nextTemplateScanAt
+    if allowScan then nextTemplateScanAt = tickCount + 80 end
+    if not enemyTemplateClass and allowScan then
         eachEnemy(function(o)
             if not enemyTemplateClass then enemyTemplateClass = o:GetClass() end
         end)
     end
-    local spawner = findLiveSpawner()
+    local spawner = allowScan and findLiveSpawner() or nil
     if spawner then
         pcall(function()
             if not enemyTemplateClass and spawner.m_SpawningClass then
@@ -785,7 +790,12 @@ local function gameTick()
     if not playerPawn or not playerPawn:IsValid() then
         playerPawn = findPlayer()
         debugInfo.player = false
-        if not playerPawn then return end
+        if not playerPawn then
+            -- Still emit a heartbeat so the bridge/log prove the mod is alive
+            -- at menus/loading (state.json exists but has no you/ped).
+            latestState = { context = { source = "sifu", debug = debugInfo } }
+            return
+        end
         debugInfo.player = sName(playerPawn)
         log("player pawn: " .. debugInfo.player)
         captureTemplates()
