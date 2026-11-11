@@ -429,7 +429,7 @@ local function ensureGunProp()
         Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
     }
     local ok, actor = pcall(function()
-        local a = gs:BeginDeferredActorSpawnFromClass(playerPawn, cls, t, 1, nil)
+        local a = gs:BeginSpawningActorFromClass(playerPawn, cls, t, false, nil)
         if a then gs:FinishSpawningActor(a, t) end
         return a
     end)
@@ -487,7 +487,7 @@ local function spawnCompanion(quiet)
     local spawnerCls = StaticFindObject(CLS_AI_SPAWNER)
     if gs and world and spawnerCls then
         local ok, spawner = pcall(function()
-            local s = gs:BeginDeferredActorSpawnFromClass(playerPawn, spawnerCls, transform, 1, nil)
+            local s = gs:BeginSpawningActorFromClass(playerPawn, spawnerCls, transform, false, nil)
             if s then gs:FinishSpawningActor(s, transform) end
             return s
         end)
@@ -506,7 +506,7 @@ local function spawnCompanion(quiet)
     end
     -- Path 2: deferred spawn of the enemy class itself + default controller.
     local ok, actor = pcall(function()
-        local a = gs:BeginDeferredActorSpawnFromClass(playerPawn, enemyTemplateClass, transform, 1, nil)
+        local a = gs:BeginSpawningActorFromClass(playerPawn, enemyTemplateClass, transform, false, nil)
         if a then gs:FinishSpawningActor(a, transform) end
         return a
     end)
