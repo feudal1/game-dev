@@ -1,4 +1,4 @@
--- GameBuddySifu â€” Sifu AI companion bridge (UE4SS Lua mod)
+-- GameBuddySifu â€?Sifu AI companion bridge (UE4SS Lua mod)
 --
 -- Same 8809 brain contract as gta5-story (see game-dev/docs/architecture.md),
 -- but delivered over files instead of in-process WinHTTP:
@@ -205,7 +205,7 @@ end
 local charUClass = nil
 local function isRealCharacter(pawn)
     -- Menu/boot maps contain a bare "Pawn" that is NOT the actual Sifu
-    -- character â€” gating on ACharacter avoids running any heavy work (asset
+    -- character â€?gating on ACharacter avoids running any heavy work (asset
     -- loads, object scans) against the startup puppet.
     if not charUClass then charUClass = StaticFindObject("/Script/Engine.Character") end
     if not charUClass then return true end
@@ -214,7 +214,7 @@ local function isRealCharacter(pawn)
 end
 
 local function findPlayer()
-    -- Cheap path first: PlayerController.Pawn â€” no full-object scan.
+    -- Cheap path first: PlayerController.Pawn â€?no full-object scan.
     for _, pcName in ipairs({ "PlayerController", "SCPlayerController" }) do
         local pc = FindFirstOf(pcName)
         if pc and pc:IsValid() and pc.Pawn and pc.Pawn:IsValid()
@@ -236,8 +236,7 @@ end
 
 local actorUClass = nil
 local function eachEnemy(fn)
-    -- GetAllActorsOfClass is engine-native (no GUObjectArray walk by UE4SS â€”
-    -- ForEachUObject deadlocked the game thread here).
+    -- GetAllActorsOfClass is engine-native (no GUObjectArray walk by UE4SS â€?    -- ForEachUObject deadlocked the game thread here).
     if not actorUClass then actorUClass = StaticFindObject("/Script/Engine.Actor") end
     if not charUClass then charUClass = StaticFindObject("/Script/Engine.Character") end
     if not gsObj then gsObj = StaticFindObject("/Script/Engine.Default__GameplayStatics") end
@@ -408,7 +407,7 @@ local function applyMesh(pawn)
     end
 end
 
--- Cosmetic gun in the player's right hand. Pure prop â€” damage comes from the
+-- Cosmetic gun in the player's right hand. Pure prop â€?damage comes from the
 -- G-key hitscan, not the mesh. Socket name tries a list and logs the winner.
 local function ensureGunProp()
     if not (playerPawn and playerPawn:IsValid()) then return end
@@ -430,7 +429,7 @@ local function ensureGunProp()
         Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
     }
     local ok, actor = pcall(function()
-        local a = gs:BeginDeferredActorSpawnFromClass(world, cls, t, 1, nil)
+        local a = gs:BeginDeferredActorSpawnFromClass(playerPawn, cls, t, 1, nil)
         if a then gs:FinishSpawningActor(a, t) end
         return a
     end)
@@ -488,7 +487,7 @@ local function spawnCompanion(quiet)
     local spawnerCls = StaticFindObject(CLS_AI_SPAWNER)
     if gs and world and spawnerCls then
         local ok, spawner = pcall(function()
-            local s = gs:BeginDeferredActorSpawnFromClass(world, spawnerCls, transform, 1, nil)
+            local s = gs:BeginDeferredActorSpawnFromClass(playerPawn, spawnerCls, transform, 1, nil)
             if s then gs:FinishSpawningActor(s, transform) end
             return s
         end)
@@ -507,7 +506,7 @@ local function spawnCompanion(quiet)
     end
     -- Path 2: deferred spawn of the enemy class itself + default controller.
     local ok, actor = pcall(function()
-        local a = gs:BeginDeferredActorSpawnFromClass(world, enemyTemplateClass, transform, 1, nil)
+        local a = gs:BeginDeferredActorSpawnFromClass(playerPawn, enemyTemplateClass, transform, 1, nil)
         if a then gs:FinishSpawningActor(a, transform) end
         return a
     end)
@@ -792,7 +791,7 @@ local function gameTick()
     if settleAt then
         if tickCount < settleAt then
             -- Blocking calls during level streaming (LoadAsset, FindAllOf,
-            -- actor spawn) can deadlock on the async-loading lock â€” stay quiet.
+            -- actor spawn) can deadlock on the async-loading lock â€?stay quiet.
             debugInfo.settle = settleAt - tickCount
             latestState = { context = { source = "sifu", debug = debugInfo } }
             return
@@ -800,7 +799,7 @@ local function gameTick()
         settleAt = nil
     end
     -- Staged post-settle init: ONE risky call family per tick, each bracketed
-    -- by log lines â€” a freeze names its culprit as the last "initN begin".
+    -- by log lines â€?a freeze names its culprit as the last "initN begin".
     initStage = initStage + 1
     if initStage < 5 then
         if initStage == 1 then
@@ -904,7 +903,7 @@ end)
 -- Loading/transition gate: queueing ExecuteInGameThread callbacks while the
 -- engine streams a map appears to deadlock the load (freeze exactly at level
 -- entry). ClientRestart is a UFunction the stock CheatManagerEnablerMod hooks
--- successfully â€” use it as the "level entered" signal, plus an 8s margin.
+-- successfully â€?use it as the "level entered" signal, plus an 8s margin.
 local levelReadyAt = math.huge
 local okHook = pcall(RegisterHook, "/Script/Engine.PlayerController:ClientRestart", function()
     levelReadyAt = os.time() + 8
@@ -913,7 +912,7 @@ end)
 log("ClientRestart hook ok=" .. tostring(okHook))
 
 -- Game-thread pump: commands, state collection, follow steering, aim dot.
--- NB: LoopAsync STOPS when the callback returns true â€” must return false.
+-- NB: LoopAsync STOPS when the callback returns true â€?must return false.
 LoopAsync(120, function()
     if os.time() >= levelReadyAt then
         ExecuteInGameThread(function()
@@ -924,8 +923,7 @@ LoopAsync(120, function()
     return false
 end)
 
--- Async pump: serializes latestState and picks up commands.lua. File I/O only â€”
--- no UObject access on this thread.
+-- Async pump: serializes latestState and picks up commands.lua. File I/O only â€?-- no UObject access on this thread.
 LoopAsync(1000, function()
     local cmds = readCommandFile()
     if cmds then pendingCommands = cmds end
