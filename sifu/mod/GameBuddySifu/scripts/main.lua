@@ -64,7 +64,8 @@ local lastAimPoint = nil       -- FVector table, for logging/shoot origin check
 local lastAimTarget = nil      -- AActor under the dot right now
 local aimLogged = false
 local drawLogged = false
-local rtLogged = falselocal enabled = true
+local rtLogged = false
+local enabled = true
 local autoSpawnAt = nil
 local settleAt = nil          -- post-pawn quiet period (no scans/loads while level streams)
 local initStage = 0           -- staged post-settle init (one risky call per tick)
@@ -147,6 +148,9 @@ end
 -- ---------- runtime discovery helpers (game thread only) ----------
 
 local function sName(o)
+    if not o then return "nil" end
+    local okV, valid = pcall(function() return o:IsValid() end)
+    if not (okV and valid) then return tostring(o) end
     local ok, n = pcall(function() return o:GetFullName() end)
     return ok and n or tostring(o)
 end
@@ -197,7 +201,14 @@ local function findComponent(owner, classShortName)
     -- (others can hard-AV on a null this). Gate with it before anything else.
     if not owner then return nil end
     local byClass = compByOwner[owner]
-    if byClass and byClass[classShortName] then return byClass[classShortName] end
+    local cached = byClass and byClass[classShortName]
+    if cached then
+        -- Cached components die with their owner (level unload / actor death);
+        -- a dead wrapper has a null remote ptr and any member call on it AVs.
+        local okV, valid = pcall(function() return cached:IsValid() end)
+        if okV and valid then return cached end
+        byClass[classShortName] = nil
+    end
     for _, c in pairs(FindAllOf(classShortName) or {}) do
         local okV, valid = pcall(function() return c:IsValid() end)
         if okV and valid then
@@ -244,8 +255,13 @@ local function findPlayer()
     local found = nil
     ForEachUObject(function(o)
         if found then return end
+        local okV, valid = pcall(function() return o:IsValid() end)
+        if not (okV and valid) then return end
+        -- Half-constructed objects pass IsValid but can AV on real engine
+        -- calls; IsA is the cheapest type gate, run it before anything else.
+        if not isRealCharacter(o) then return end
         local ok, isp = pcall(function() return o:IsPlayerControlled() end)
-        if ok and isp and o:IsValid() and isRealCharacter(o) then found = o end
+        if ok and isp then found = o end
     end)
     return found
 end
@@ -404,7 +420,8 @@ local function captureTemplates()
             end
         end)
         pcall(function()
-            if factionAlly == nil and playerPawn and playerPawn.m_eFaction ~= nil then
+            if factionAlly == nil and playerPawn and playerPawn:IsValid()
+                and playerPawn.m_eFaction ~= nil then
                 factionAlly = playerPawn.m_eFaction
             end
         end)
@@ -432,7 +449,7 @@ local function flipToAlly(pawn)
         log("BPF_SetFaction(" .. tostring(factionAlly) .. ") ok=" .. tostring(okF) .. " " .. tostring(errF))
     end
     local social = findComponent(pawn, "SocialComponent")
-    if social then
+    if social and playerPawn and playerPawn:IsValid() then
         log("calling SetRelationship")
         local okS, errS = pcall(function() social:SetRelationship(playerPawn, 0) end)
         log("SocialComponent:SetRelationship ok=" .. tostring(okS) .. " " .. tostring(errS))
@@ -663,7 +680,7 @@ local function pollForNewEnemy()
     if found then
         adoptIgnore = nil
         companion = found
-        local p = playerPawn and playerPawn:K2_GetActorLocation()
+        local p = playerPawn and playerPawn:IsValid() and playerPawn:K2_GetActorLocation()
         if p then
             pcall(function()
                 companion:K2_SetActorLocation({ X = p.X + 150.0, Y = p.Y, Z = p.Z }, false, nil, false)
@@ -718,7 +735,7 @@ function handlers.dismiss() enabled = false despawnCompanion() return { ok = tru
 function handlers.spawn() enabled = true spawnCompanion() return { ok = true } end
 function handlers.recall()
     enabled = true
-    if companion and companion:IsValid() and playerPawn then
+    if companion and companion:IsValid() and playerPawn and playerPawn:IsValid() then
         local p = playerPawn:K2_GetActorLocation()
         pcall(function() companion:K2_SetActorLocation({ X = p.X + 120.0, Y = p.Y, Z = p.Z }, false, nil, false) end)
         mode = "follow"
@@ -766,7 +783,7 @@ local function applyCommand(c)
 end
 
 local function followStep()
-    if not (companion and companion:IsValid() and playerPawn) then return end
+    if not (companion and companion:IsValid() and playerPawn and playerPawn:IsValid()) then return end
     local okP, p = pcall(function() return playerPawn:K2_GetActorLocation() end)
     local okQ, q = pcall(function() return companion:K2_GetActorLocation() end)
     if not (okP and okQ and p and q) then return end
@@ -782,6 +799,8 @@ local function followStep()
     moveReissueAt = tickCount + 12 -- ~1.5s at ~120ms ticks
     local okC, ctrl = pcall(function() return companion.Controller end)
     if not (okC and ctrl) then return end
+    local okV, cvalid = pcall(function() return ctrl:IsValid() end)
+    if not (okV and cvalid) then return end
     if mode == "stop" then
         pcall(function() ctrl:StopMovement() end)
     elseif mode == "follow" and dist > 300 then
@@ -821,7 +840,8 @@ local function aimStep()
     if not gsObj then gsObj = StaticFindObject("/Script/Engine.Default__GameplayStatics") end
     local ksl = kslObj
     if not ksl then return end
-    local world = gsObj and gsObj:GetWorld() or (playerPawn and playerPawn:GetWorld())
+    local world = gsObj and gsObj:GetWorld()
+        or (playerPawn and playerPawn:IsValid() and playerPawn:GetWorld())
     local stop = { X = loc.X + fwd.X * SHOT_RANGE, Y = loc.Y + fwd.Y * SHOT_RANGE, Z = loc.Z + fwd.Z * SHOT_RANGE }
     lastAimTarget = nil
     local point = { X = loc.X + fwd.X * 1500.0, Y = loc.Y + fwd.Y * 1500.0, Z = loc.Z + fwd.Z * 1500.0 }
