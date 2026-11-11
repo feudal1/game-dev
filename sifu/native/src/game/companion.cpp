@@ -175,52 +175,138 @@ void TrySpawn(ue::UObject* world, ue::UObject* player) {
     snprintf(g_debug, sizeof(g_debug), "spawned %s", path[0] ? path : "?");
 }
 
+// UPlayerAnim field offsets, verified on this build by SifuCoop's structdump:
+// owner velocity 0xFB4, length 0xFC0, V0/V1/V2 bands 0xFC4.., wanted 0x15E4.
+constexpr std::uintptr_t kAnimOwnerVelocity = 0x0FB4;
+constexpr std::uintptr_t kAnimOwnerVelocityLength = 0x0FC0;
+constexpr std::uintptr_t kAnimVelocityMaxV0 = 0x0FC4;
+constexpr std::uintptr_t kAnimVelocityMaxV1 = 0x0FC8;
+constexpr std::uintptr_t kAnimVelocityMaxV2 = 0x0FCC;
+constexpr std::uintptr_t kAnimWantedSpeed = 0x15E4;
+constexpr std::uintptr_t kAnimMinSize = 0x1600;
+
+void InjectAnimPresentation(ue::UObject* actor, const ue::FVector& velocity) {
+    ue::UObject* anim = ue::GetAnimInstance(actor);
+    if (!anim) return;
+    // Only write through when the instance is large enough to actually be a
+    // UPlayerAnim-sized object; smaller USCAnimInstance layouts must not be
+    // touched.
+    if (!ue::RangeReadable(anim, kAnimMinSize)) return;
+    auto* bytes = reinterpret_cast<std::uint8_t*>(anim);
+    const float speed = sqrtf(velocity.X * velocity.X + velocity.Y * velocity.Y);
+    memcpy(bytes + kAnimOwnerVelocity, &velocity, sizeof(velocity));
+    memcpy(bytes + kAnimOwnerVelocityLength, &speed, sizeof(speed));
+    memcpy(bytes + kAnimWantedSpeed, &speed, sizeof(speed));
+}
+
+// Band thresholds as SifuCoop's fallback: idle<=20, walk<240, jog<475, run>=475.
+int BandForSpeed(float speed) {
+    if (speed <= 20.f) return 0;
+    if (speed < 240.f) return 1;
+    if (speed < 475.f) return 2;
+    return 3;
+}
+
+// Corrected-teleport drive, the exact pattern SifuCoop uses for driven bodies:
+// the body is dragged toward the target by small per-frame teleports while the
+// movement component derives the speed band itself from the direct-move input.
+// This is what makes a pawn without a nav path follow at full speed.
+void DriveTo(ue::UObject* actor, const ue::FVector& target, const ue::FRotator& rotation) {
+    ue::FVector current = {};
+    if (!ue::GetActorLocation(actor, &current)) {
+        TeleportActor(actor, target, rotation);
+        return;
+    }
+    const float dx = target.X - current.X;
+    const float dy = target.Y - current.Y;
+    const float dz = target.Z - current.Z;
+    const float dist = sqrtf(dx * dx + dy * dy);
+
+    if (dist > 600.f || fabsf(dz) > 250.f) {
+        TeleportActor(actor, target, rotation);
+        RequestDirectMove(actor, ue::FVector{}, false);
+        WritePresentationVelocity(g_ptargets, ue::FVector{});
+        SetPresentationVelocity(actor, ue::FVector{});
+        InjectAnimPresentation(actor, ue::FVector{});
+        return;
+    }
+
+    // Frame-rate-adjusted position correction (0.30 @60fps).
+    const float dt = hooks::FrameDeltaSeconds();
+    const float retained = powf(0.70f, dt * 60.f);
+    float alpha = 1.f - retained;
+    if (alpha < 0.f) alpha = 0.f;
+    if (alpha > 1.f) alpha = 1.f;
+    const ue::FVector corrected{current.X + dx * alpha, current.Y + dy * alpha,
+                                current.Z + dz * alpha};
+
+    // Presentation velocity = what the correction itself produces this frame.
+    ue::FVector pv{};
+    if (dt > 0.001f && dist > 35.f) {
+        pv = {(corrected.X - current.X) / dt, (corrected.Y - current.Y) / dt, 0.f};
+        const float speed = sqrtf(pv.X * pv.X + pv.Y * pv.Y);
+        if (speed > 1200.f) {
+            pv.X *= 1200.f / speed;
+            pv.Y *= 1200.f / speed;
+        }
+    }
+    TeleportActor(actor, corrected, rotation);
+    WritePresentationVelocity(g_ptargets, pv);
+    SetPresentationVelocity(actor, pv);
+    RequestDirectMove(actor, pv, false);
+    InjectAnimPresentation(actor, pv);
+
+    // Command the speed band on change only (blend takes 0.3-1s; commanding
+    // every frame restarts it every frame).
+    static int last_band = -1;
+    const int band = BandForSpeed(sqrtf(pv.X * pv.X + pv.Y * pv.Y));
+    if (band != last_band) {
+        SetActorSpeedState(actor, band);
+        last_band = band;
+    }
+}
+
 void Drive(ue::UObject* player) {
     ue::FVector pp = {}, cp = {};
     if (!ue::GetActorLocation(player, &pp) || !ue::GetActorLocation(g_companion, &cp)) return;
 
-    float tx = pp.X, ty = pp.Y, tz = pp.Z;
-    float stop_dist = 220.f;
-    float teleport_dist = 3000.f;
+    ue::FVector target = pp;
+    ue::FRotator prot = {};
+    ue::GetActorRotation(player, &prot);
+
     if (g_mode == Mode::GoTo) {
-        tx = static_cast<float>(g_goto.X);
-        ty = static_cast<float>(g_goto.Y);
-        tz = static_cast<float>(g_goto.Z);
-        stop_dist = 160.f;
-        teleport_dist = 1e9f; // never teleport on a goto
-    } else if (g_mode == Mode::Stop) {
+        target = {static_cast<float>(g_goto.X), static_cast<float>(g_goto.Y),
+                  static_cast<float>(g_goto.Z)};
+    } else if (g_mode == Mode::Follow) {
+        // Follow 150cm behind the player's facing direction.
+        const float rad = prot.Yaw * 3.14159265f / 180.f;
+        target.X = pp.X - 150.f * cosf(rad);
+        target.Y = pp.Y - 150.f * sinf(rad);
+    } else { // Stop
         WritePresentationVelocity(g_ptargets, ue::FVector{});
         SetPresentationVelocity(g_companion, ue::FVector{});
         SetActorSpeedState(g_companion, 0);
+        RequestDirectMove(g_companion, ue::FVector{}, false);
+        InjectAnimPresentation(g_companion, ue::FVector{});
         return;
     }
 
-    const float dx = tx - cp.X, dy = ty - cp.Y, dz = tz - cp.Z;
-    const float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+    const float dx = target.X - cp.X, dy = target.Y - cp.Y;
+    const float dist_xy = sqrtf(dx * dx + dy * dy);
 
-    if (dist > teleport_dist) {
-        ue::FRotator pr = {};
-        ue::GetActorRotation(player, &pr);
-        const float rad = pr.Yaw * 3.14159265f / 180.f;
-        ue::FVector np{pp.X + 150.f * cosf(rad), pp.Y + 150.f * sinf(rad), pp.Z + 30.f};
-        if (TeleportActor(g_companion, np, pr)) {
-            SC_LOG("companion: teleported next to player (was %.0fcm away)", dist);
-        }
-        return;
-    }
-
-    ue::FVector vel = {};
-    if (dist > stop_dist) {
-        const float speed = dist > 800.f ? 600.f : 320.f;
-        vel = {dx / dist * speed, dy / dist * speed, dz / dist * speed};
-        RequestDirectMove(g_companion, vel, false);
-        SetActorSpeedState(g_companion, dist > 800.f ? 2 : 1);
-    } else {
+    // Close enough: stand still, but keep following rotation.
+    const float stop_dist = (g_mode == Mode::GoTo) ? 160.f : 80.f;
+    if (dist_xy <= stop_dist && g_mode != Mode::Stop) {
+        WritePresentationVelocity(g_ptargets, ue::FVector{});
+        SetPresentationVelocity(g_companion, ue::FVector{});
         SetActorSpeedState(g_companion, 0);
+        RequestDirectMove(g_companion, ue::FVector{}, false);
+        InjectAnimPresentation(g_companion, ue::FVector{});
         if (g_mode == Mode::GoTo) g_mode = Mode::Follow;
+        return;
     }
-    WritePresentationVelocity(g_ptargets, vel);
-    SetPresentationVelocity(g_companion, vel);
+
+    DriveTo(g_companion, target, prot);
 }
 
 void ApplyCommand(const bridge::Command& cmd, ue::UObject* player) {
