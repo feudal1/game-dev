@@ -147,6 +147,11 @@ local function sName(o)
     return ok and n or tostring(o)
 end
 
+local function fnameStr(n)
+    local ok, s = pcall(function() return n:ToString() end)
+    return (ok and s) or tostring(n)
+end
+
 local function enumValueByName(enumPath, fragments)
     local e = StaticFindObject(enumPath)
     if not e then return nil end
@@ -155,7 +160,7 @@ local function enumValueByName(enumPath, fragments)
         e:ForEachName(function(a, b)
             local name, value = a, b
             if type(a) == "number" then name, value = b, a end
-            name = tostring(name)
+            name = fnameStr(name)
             for _, frag in ipairs(fragments) do
                 if name:find(frag, 1, true) then found = tonumber(value) or value end
             end
@@ -170,7 +175,10 @@ local function buildStatNameMap()
     if not e then return end
     for i = 0, 31 do
         local ok, n = pcall(function() return e:GetNameByValue(i) end)
-        if ok and n and tostring(n) ~= "None" then statNameByIndex[i] = tostring(n) end
+        if ok and n then
+            local s = fnameStr(n)
+            if s ~= "None" then statNameByIndex[i] = s end
+        end
     end
     if next(statNameByIndex) then
         local parts = {}
@@ -484,6 +492,7 @@ local function spawnCompanion(quiet)
             if s then gs:FinishSpawningActor(s, transform) end
             return s
         end)
+        log("spawn p1 ok=" .. tostring(ok) .. " spawner=" .. tostring(spawner))
         if ok and spawner and spawner:IsValid() then
             companionSpawner = spawner
             pcall(function() spawner.m_SpawningClass = enemyTemplateClass end)
@@ -502,6 +511,7 @@ local function spawnCompanion(quiet)
         if a then gs:FinishSpawningActor(a, transform) end
         return a
     end)
+    log("spawn p2 ok=" .. tostring(ok) .. " actor=" .. tostring(actor))
     if ok and actor and actor:IsValid() then
         pcall(function() actor:SpawnDefaultController() end)
         companion = actor
@@ -675,10 +685,11 @@ local function aimStep()
     local stop = { X = loc.X + fwd.X * SHOT_RANGE, Y = loc.Y + fwd.Y * SHOT_RANGE, Z = loc.Z + fwd.Z * SHOT_RANGE }
     lastAimTarget = nil
     local point = { X = loc.X + fwd.X * 1500.0, Y = loc.Y + fwd.Y * 1500.0, Z = loc.Z + fwd.Z * 1500.0 }
+    local ignore, hit = {}, {}
+    local white = { R = 1, G = 1, B = 1, A = 1 }
     local ok, rets = pcall(function()
-        -- LineTraceSingle(WorldContext, Start, End, ETraceTypeQuery, bTraceComplex,
-        -- ActorsToIgnore, EDrawDebugTrace, out HitResult, bIgnoreSelf, color, hitColor, drawTime)
-        return { ksl:LineTraceSingle(world, loc, stop, 0, false, nil, 0, nil, true, nil, nil, 0.0) }
+        -- stock LineTraceMod signature: out params must be tables, colors too
+        return { ksl:LineTraceSingle(world, loc, stop, 0, false, ignore, 0, hit, true, white, white, 0.0) }
     end)
     if not aimLogged then
         aimLogged = true
@@ -690,13 +701,15 @@ local function aimStep()
     end
     if ok and rets then
         -- Out params come back after the return value; find the HitResult table.
-        local hit = nil
+        local hitR = nil
         for _, r in ipairs(rets) do
-            if type(r) == "table" and (r.ImpactPoint or r.HitActor or r.Actor) then hit = r break end
+            if type(r) == "table" and (r.ImpactPoint or r.HitActor or r.Actor) then hitR = r break end
         end
-        if hit and hit.ImpactPoint then
-            point = hit.ImpactPoint
-            lastAimTarget = hit.HitActor or (hit.GetActor and hit:GetActor()) or hit.Actor
+        if not hitR and hit and hit.ImpactPoint then hitR = hit end
+        if hitR and hitR.ImpactPoint then
+            point = hitR.ImpactPoint
+            local okA, actor = pcall(function() return hitR.Actor:Get() end)
+            lastAimTarget = (okA and actor) or hitR.HitActor or hitR.Actor
         end
     end
     lastAimPoint = point
