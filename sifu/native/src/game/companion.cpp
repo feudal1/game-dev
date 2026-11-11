@@ -139,19 +139,47 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
                    static_cast<void*>(male_mesh));
         }
     }
-    if (mesh_comp && male_mesh) {
+    if (male_mesh) {
+        // Swap every USkeletalMeshComponent on the pawn: Sifu characters use
+        // several (body/head/outfit), and GetComponentByClass only returns
+        // the first -- the visible one may be another. AActor::
+        // InstanceComponents is a TArray<UActorComponent*> at +0x278 per the
+        // V_1.27_6703 header dump.
+        struct FCompArray {
+            ue::UObject** data;
+            std::int32_t num;
+            std::int32_t max;
+        };
+        auto* comps = reinterpret_cast<FCompArray*>(
+            reinterpret_cast<char*>(pawn) + 0x278);
         struct SetMeshParams {
             ue::UObject* NewMesh;
             bool bReinitPose;
         } mp = {male_mesh, true};
-        if (ue::CallFunction(mesh_comp, L"SetSkeletalMesh", &mp)) {
-            SC_LOG("companion: mesh swapped to SK_M_MainChar_01");
-        } else {
-            SC_LOG("companion: SetSkeletalMesh did not dispatch");
+        int swapped = 0;
+        if (comps->data && comps->num > 0 && comps->num < 256) {
+            for (std::int32_t i = 0; i < comps->num; ++i) {
+                ue::UObject* comp = comps->data[i];
+                if (!comp) continue;
+                char class_path[256] = {};
+                ue::GetObjectClassPathName(comp, class_path,
+                                           sizeof(class_path));
+                if (!strstr(class_path, "SkeletalMeshComponent")) continue;
+                char comp_name[160] = {};
+                ue::GetObjectPathName(comp, comp_name, sizeof(comp_name));
+                if (ue::CallFunction(comp, L"SetSkeletalMesh", &mp)) {
+                    ++swapped;
+                    SC_LOG("companion: %s <- SK_M_MainChar_01", comp_name);
+                } else {
+                    SC_LOG("companion: %s SetSkeletalMesh did not dispatch",
+                           comp_name);
+                }
+            }
         }
+        SC_LOG("companion: mesh swap done, %d components", swapped);
     } else {
-        SC_LOG("companion: mesh swap skipped (comp=%p asset=%p)",
-               static_cast<void*>(mesh_comp), static_cast<void*>(male_mesh));
+        SC_LOG("companion: mesh swap skipped (asset=%p comp=%p)",
+               static_cast<void*>(male_mesh), static_cast<void*>(mesh_comp));
     }
 
     // Movement component only ticks once a controller exists; then stop the
