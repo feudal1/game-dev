@@ -524,76 +524,32 @@ local function spawnCompanion(quiet)
         log("spawn fail: " .. detail)
     end
     if not (playerPawn and playerPawn:IsValid()) then fail("no player pawn") return end
-    if not enemyTemplateClass then fail("no enemy alive to clone class from") return end
-    local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
-    local world = playerPawn:GetWorld()
+    -- world:SpawnActor returns INVALID objects even for /Script/Engine.Actor in
+    -- this UE4SS build — spawning is dead here. Adopt a live enemy instead:
+    -- the game's own pipeline already gave it a valid body and a real brain.
     local p = playerPawn:K2_GetActorLocation()
-    local transform = {
-        Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
-        Translation = { X = p.X + 150.0, Y = p.Y, Z = p.Z },
-        Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
-    }
-    -- world:SpawnActor succeeded but returned an *invalid* object every time
-    -- (collision rejection, most likely — it has no collision-override arg).
-    -- IsValid() is the only null-safe member call; gate EVERYTHING behind it.
-    -- Probe GameplayStatics deferred spawn with collision overrides (the path
-    -- SifuCoop uses) and log each attempt's error for diagnosis.
-    local vec = { X = p.X + 200.0, Y = p.Y + 200.0, Z = p.Z + 50.0 }
-    local rot = { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }
-    local xf = { Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
-                 Translation = vec, Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 } }
-    local function probe(tag, fn)
-        local okT, a = pcall(fn)
-        if not okT then
-            log("spawn try " .. tag .. " ERR " .. tostring(a))
-            return nil
-        end
-        if a == nil then
-            log("spawn try " .. tag .. " -> nil")
-            return nil
-        end
-        local okV, valid = pcall(function() return a:IsValid() end)
-        log("spawn try " .. tag .. " valid=" .. tostring(okV and valid))
-        if okV and valid then return a end
-        return nil -- never touch members on an invalid object: hard AV
+    local best, bestD = nil, math.huge
+    eachEnemy(function(o)
+        local q = pos(o)
+        if not q then return end
+        local d = (q.x - p.X) ^ 2 + (q.y - p.Y) ^ 2 + (q.z - p.Z) ^ 2
+        if d < bestD then best, bestD = o, d end
+    end)
+    if not best then
+        fail("no live enemy to adopt")
+        return
     end
-    -- Diagnose once: what class did captureTemplates actually give us?
-    -- A SKEL_/REINST_ class is unspawnable — refetch via StaticFindObject.
-    if not spawnDiagLogged then
-        spawnDiagLogged = true
-        local okCN, cn = pcall(function() return enemyTemplateClass:GetFullName() end)
-        templateClassPath = okCN and cn and tostring(cn):gsub("^%S+%s+", "") or nil
-        log("template class name=" .. tostring(okCN and cn) .. " path=" .. tostring(templateClassPath))
+    companion = best
+    pcall(function()
+        companion:K2_SetActorLocation({ X = p.X + 150.0, Y = p.Y, Z = p.Z }, false, nil, false)
+    end)
+    flipToAlly(companion)
+    applyMesh(companion)
+    pendingEvents[#pendingEvents + 1] = { type = "spawned" }
+    if not quiet then
+        lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = true, detail = "adopted enemy" }
     end
-    local reCls = templateClassPath and StaticFindObject(templateClassPath)
-    local baseCls = StaticFindObject("/Script/Engine.Actor")
-    local tries = {
-        { "world:SpawnActor(Engine.Actor)", function() -- binding sanity check
-            return baseCls and world:SpawnActor(baseCls, vec, rot) end },
-        { "world:SpawnActor(cls by path)", function()
-            return reCls and world:SpawnActor(reCls, vec, rot) end },
-        { "world:SpawnActor(cls by GetClass)", function()
-            return world:SpawnActor(enemyTemplateClass, vec, rot) end },
-    }
-    local actor = nil
-    for _, t in ipairs(tries) do
-        actor = probe(t[1], t[2])
-        if actor then break end
-    end
-    if actor then
-        local okC, errC = pcall(function() actor:SpawnDefaultController() end)
-        log("SpawnDefaultController ok=" .. tostring(okC) .. " " .. tostring(errC))
-        companion = actor
-        flipToAlly(companion)
-        applyMesh(companion)
-        pendingEvents[#pendingEvents + 1] = { type = "spawned" }
-        if not quiet then
-            lastActionResult[#lastActionResult + 1] = { action = "spawn", ok = true, detail = "direct spawn" }
-        end
-        log("companion spawned: " .. sName(companion))
-    else
-        fail("spawn call failed")
-    end
+    log("companion adopted enemy: " .. sName(companion))
 end
 
 local function despawnCompanion()
@@ -904,8 +860,11 @@ local function gameTick()
     if enabled and not companion and not companionSpawner then
         if not autoSpawnAt then autoSpawnAt = tickCount + AUTO_SPAWN_DELAY end
         if tickCount >= autoSpawnAt then
-            autoSpawnAt = nil
+            -- On failure (e.g. no enemy in a safe room) wait ~15s, not 2s —
+            -- the world scan per attempt was causing visible stutter.
+            autoSpawnAt = tickCount + 120
             spawnCompanion(true)
+            if companion then autoSpawnAt = nil end
         end
     end
     if companion then
@@ -919,7 +878,7 @@ local function gameTick()
         end
         pendingCommands = {}
     end
-    probeStats(playerPawn)
+    if tickCount % 20 == 0 then probeStats(playerPawn) end -- 16 BPF calls/tick = stutter
     local hp = healthOf(playerPawn)
     if hp and lastPlayerHealth and lastPlayerHealth - hp >= 3 then
         pendingEvents[#pendingEvents + 1] = { type = "damage", who = "you", amount = lastPlayerHealth - hp }
@@ -931,7 +890,7 @@ local function gameTick()
     end
     lastPedHealth = chp or lastPedHealth
     followStep()
-    aimStep()
+    if tickCount % 2 == 0 then aimStep() end -- half-rate aim trace, still ~4Hz dot
     debugInfo.template = enemyTemplateClass and true or false
     debugInfo.spawnerQueued = companionSpawner ~= nil
     debugInfo.companion = companion and sName(companion) or false
