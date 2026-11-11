@@ -616,11 +616,14 @@ local function spawnCompanion(quiet)
             local okCP, pc2 = pcall(function() return gs:CreatePlayer(playerPawn, 1, true) end)
             log("CreatePlayer ok=" .. tostring(okCP) .. " pc2=" .. tostring(pc2))
             if okCP and pc2 then
-                local okV, valid = pcall(function() return pc2:IsValid() end)
-                if okV and valid then
+                -- IsValid() is a false-negative on freshly created objects in
+                -- this UE4SS build; GetAddress()~=0 is the honest check.
+                local okA, addr = pcall(function() return pc2:GetAddress() end)
+                if okA and addr ~= 0 then
                     secondController = pc2
+                    log("second controller live at 0x" .. string.format("%x", addr))
                 else
-                    log("CreatePlayer returned invalid controller")
+                    log("CreatePlayer returned dead wrapper addr=" .. tostring(addr))
                 end
             end
         end
@@ -661,25 +664,26 @@ end
 -- After spawn attempts (summon/armed spawner), watch for a NEW enemy actor
 -- that wasn't in the pre-attempt snapshot and adopt it as the companion.
 local function pollForNewEnemy()
-    if not adoptIgnore then return end
+    if not adoptIgnore and not (secondController and not companion) then return end
     if tickCount % 16 ~= 0 then return end -- ~2s cadence
-    if tickCount > (adoptSince or 0) + 80 then
+    if adoptIgnore and tickCount > (adoptSince or 0) + 80 then
         adoptIgnore = nil
         log("no fresh enemy appeared; giving up this round")
-        return
     end
     local found = nil
     if secondController then
         local okP, pawn2 = pcall(function() return secondController:K2_GetPawn() end)
-        if okP and pawn2 then
-            local okV, valid = pcall(function() return pawn2:IsValid() end)
-            if okV and valid and pawn2 ~= playerPawn then found = pawn2 end
+        if okP and pawn2 and pawn2 ~= playerPawn then
+            local okA, addr = pcall(function() return pawn2:GetAddress() end)
+            if okA and addr ~= 0 then found = pawn2 end
         end
     end
-    eachEnemy(function(o)
-        if not found and not adoptIgnore[o] then found = o end
-    end)
-    if not found and playerClassForClone then
+    if adoptIgnore then
+        eachEnemy(function(o)
+            if not found and not adoptIgnore[o] then found = o end
+        end)
+    end
+    if not found and playerClassForClone and adoptIgnore then
         -- A spawned player clone is NOT an "enemy" — eachEnemy's filter drops
         -- it. Scan actors for a second instance of the player's class.
         local gs = gsObj or StaticFindObject("/Script/Engine.Default__GameplayStatics")
