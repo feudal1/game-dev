@@ -74,7 +74,10 @@ SwitchToFriendly/SetMesh/trace returns/zeroed stats），「没出来」先看�
 两个泵必须 `return false`，否则 mod 加载后跑一拍即死——症状就是
 「loaded 有、之后全没」：没人、没枪、没状态文件。
 
-开火键：**G** 或**鼠标侧键 XButton1** 都触发 hitscan。
+开火键：**G** / **鼠标侧键 XButton1** / **手柄 RT**（按住连发，600ms 间隔）。
+RT 走 `PlayerController:IsInputKeyDown`/`GetInputAnalogKeyState` 轮询
+（RegisterKeyBind 绑不了手柄）；生效的调用形态记 mod.log
+（`gamepad poll method N` + `RT press detected`）。
 
 ## 游戏内按键
 

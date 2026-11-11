@@ -60,6 +60,9 @@ local lastAimPoint = nil       -- FVector table, for logging/shoot origin check
 local lastAimTarget = nil      -- AActor under the dot right now
 local aimLogged = false
 local drawLogged = false
+local rtMethod = nil           -- which gamepad poll form the engine accepts
+local rtCooldown = 0           -- autofire gate while RT held
+local rtLogged = false
 local enabled = true
 local autoSpawnAt = nil
 local mode = "follow"       -- follow | goto | stop | attack
@@ -692,6 +695,54 @@ local function shootStep()
     log("shot " .. tostring(lastAimTarget and sName(lastAimTarget)) .. " ok=" .. tostring(ok) .. " " .. tostring(err))
 end
 
+-- ---------- gamepad RT -> fire (autofire while held) ----------
+
+local function playerController()
+    local pc = FindFirstOf("PlayerController") or FindFirstOf("SCPlayerController")
+    return (pc and pc:IsValid()) and pc or nil
+end
+
+local function rtDown()
+    -- UE has no FKey constructor in this Lua API; try the marshalling forms
+    -- until one stops erroring, then stick with it (logged once).
+    local pc = playerController()
+    if not pc then return false end
+    local probes = {
+        function() return pc:IsInputKeyDown("Gamepad_RightTrigger") end,
+        function() return pc:IsInputKeyDown({ KeyName = "Gamepad_RightTrigger" }) end,
+        function()
+            local v = pc:GetInputAnalogKeyState("Gamepad_RightTriggerAxis")
+            return type(v) == "number" and v > 0.4
+        end,
+        function()
+            local v = pc:GetInputAnalogKeyState({ KeyName = "Gamepad_RightTriggerAxis" })
+            return type(v) == "number" and v > 0.4
+        end,
+    }
+    for i, f in ipairs(probes) do
+        local ok, v = pcall(f)
+        if ok then
+            if not rtMethod then
+                rtMethod = i
+                log("gamepad poll method " .. i)
+            end
+            if i == rtMethod and v then return true end
+        end
+    end
+    return false
+end
+
+local function gamepadFireStep()
+    if not rtDown() then return end
+    if tickCount < rtCooldown then return end
+    rtCooldown = tickCount + 5 -- ~600ms autofire at ~120ms ticks
+    if not rtLogged then
+        rtLogged = true
+        log("RT press detected (method " .. tostring(rtMethod) .. ")")
+    end
+    shootStep()
+end
+
 -- ---------- state / tick ----------
 
 local function buildState()
@@ -769,6 +820,7 @@ local function gameTick()
     lastPedHealth = chp or lastPedHealth
     followStep()
     aimStep()
+    gamepadFireStep()
     debugInfo.template = enemyTemplateClass and true or false
     debugInfo.spawnerQueued = companionSpawner ~= nil
     debugInfo.companion = companion and sName(companion) or false
