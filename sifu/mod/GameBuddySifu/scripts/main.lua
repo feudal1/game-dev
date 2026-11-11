@@ -31,6 +31,9 @@ local ENUM_FACTION = "/Script/Sifu.EFactionsEnums"
 -- Pak-mod mesh (挽昼). Resolves only when pakchunk99-XXX-P.pak is installed;
 -- LoadAsset fails gracefully and the companion keeps its enemy look.
 local COMPANION_MESH = "/Game/Characters/MainChar/W/Meshes/SK_W_MainChar_01"
+-- Megascans gun prop cooked into the same pak (static mesh).
+local GUN_MESH = "/Game/Characters/MainChar/W/Props/SM_Gun"
+local GUN_SOCKETS = { "weapon_r", "hand_r", "RightHand", "WeaponSocket", "hand_ik_r" }
 
 local SHOT_DAMAGE = 50.0
 local SHOT_RANGE = 6000.0   -- cm
@@ -51,6 +54,8 @@ local behaviorCombat = nil
 local factionAlly = nil
 local companionMesh = nil      -- cached LoadAsset result (false = tried, missing)
 local camera = nil
+local gunActor = nil           -- cosmetic gun prop attached to the player's hand
+local gunMesh = nil            -- cached LoadAsset result (false = tried, missing)
 local lastAimPoint = nil       -- FVector table, for logging/shoot origin check
 local lastAimTarget = nil      -- AActor under the dot right now
 local aimLogged = false
@@ -353,6 +358,63 @@ local function applyMesh(pawn)
         local ok, err = pcall(function() pawn:BPF_SetMesh(companionMesh, true) end)
         log("BPF_SetMesh ok=" .. tostring(ok) .. " " .. tostring(err))
     end
+end
+
+-- Cosmetic gun in the player's right hand. Pure prop — damage comes from the
+-- G-key hitscan, not the mesh. Socket name tries a list and logs the winner.
+local function ensureGunProp()
+    if not (playerPawn and playerPawn:IsValid()) then return end
+    if gunMesh == nil then
+        local ok, m = pcall(function() return LoadAsset(GUN_MESH) end)
+        gunMesh = (ok and m) or false
+        log("gun asset " .. GUN_MESH .. " -> " .. tostring(gunMesh ~= false))
+    end
+    if not gunMesh then return end
+    if gunActor and gunActor:IsValid() then return end
+    local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+    local world = playerPawn:GetWorld()
+    local cls = StaticFindObject("/Script/Engine.StaticMeshActor")
+    if not (gs and world and cls) then return end
+    local p = playerPawn:K2_GetActorLocation()
+    local t = {
+        Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
+        Translation = { X = p.X, Y = p.Y, Z = p.Z },
+        Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
+    }
+    local ok, actor = pcall(function()
+        local a = gs:BeginDeferredActorSpawnFromClass(world, cls, t, 1, nil)
+        if a then gs:FinishSpawningActor(a, t) end
+        return a
+    end)
+    if not (ok and actor and actor:IsValid()) then
+        log("gun prop spawn failed")
+        return
+    end
+    local smc = actor.StaticMeshComponent
+    if smc and smc:IsValid() then
+        pcall(function() smc:SetStaticMesh(gunMesh) end)
+        pcall(function() smc:SetCollisionEnabled(0) end)
+    end
+    local mesh = playerPawn.Mesh
+    local socket = nil
+    if mesh and mesh:IsValid() then
+        for _, s in ipairs(GUN_SOCKETS) do
+            local okS, has = pcall(function() return mesh:DoesSocketExist(s) end)
+            if okS and has then socket = s break end
+        end
+    end
+    if socket then
+        local okA, errA = pcall(function()
+            actor:K2_AttachToComponent(mesh, socket, 2, 2, 2, true)
+        end)
+        log("gun attached to socket " .. socket .. " ok=" .. tostring(okA) .. " " .. tostring(errA))
+    else
+        local okA, errA = pcall(function()
+            actor:K2_AttachToActor(playerPawn, nil, 2, 2, 2, true)
+        end)
+        log("gun attached to actor (no socket found) ok=" .. tostring(okA) .. " " .. tostring(errA))
+    end
+    gunActor = actor
 end
 
 local function spawnCompanion(quiet)
@@ -687,6 +749,7 @@ local function gameTick()
         autoSpawnAt = nil
         tuneCompanion()
     end
+    ensureGunProp()
     if #pendingCommands > 0 then
         for _, c in ipairs(pendingCommands) do
             lastActionResult[#lastActionResult + 1] = applyCommand(c)

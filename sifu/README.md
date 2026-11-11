@@ -55,8 +55,14 @@ mod 写到 `%TEMP%\GameBuddySifu\`（state.json / commands.lua），不进游戏
 - **玩家打枪**：**G** = hitscan。屏幕中央的点是 `DrawDebugSphere`
   画在 `LineTraceSingle` 准星落点上（无目标时挂在 15m 处）；
   命中敌人走 `GameplayStatics::ApplyDamage`（50），失败退
-  `BPF_AddStat(healthIdx, -50)`。没有枪模型——Sifu 原生没有枪械资产，
-  手感是准星+伤害。
+  `BPF_AddStat(healthIdx, -50)`。
+- **枪模型**：Megascans `Historic Medieval Weapon Gun Generic`（H 盘库里
+  唯一的枪，~78cm 长管枪）→ Blender glb→fbx → UE 4.26 项目导入
+  `/Game/Characters/MainChar/W/Props/SM_Gun` → Cook → 随挽昼 pak 一起进
+  `~mods`（pakchunk99-XXX-P.pak，现在含全部 mod 资产）。游戏端
+  `ensureGunProp()` 生成 StaticMeshActor 挂玩家右手 socket
+  （weapon_r/hand_r/… 逐个试，命中记 mod.log），纯装饰，伤害来自 hitscan。
+  复现脚本：`assets/import_gun.py`（需 UE 编辑器开 8070）。
 
 ## 排错
 
