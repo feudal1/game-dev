@@ -187,11 +187,20 @@ local function buildStatNameMap()
     end
 end
 
+local compByOwner = {}
 local function findComponent(owner, classShortName)
+    -- Freshly spawned objects (and their components) report IsValid()==false
+    -- in this UE4SS build, so accept whatever GetOwner() returns via pcall.
+    if not owner then return nil end
+    local byClass = compByOwner[owner]
+    if byClass and byClass[classShortName] then return byClass[classShortName] end
     for _, c in pairs(FindAllOf(classShortName) or {}) do
-        if c:IsValid() then
-            local ok, o = pcall(function() return c:GetOwner() end)
-            if ok and o == owner then return c end
+        local ok, o = pcall(function() return c:GetOwner() end)
+        if ok and o == owner then
+            byClass = compByOwner[owner] or {}
+            compByOwner[owner] = byClass
+            byClass[classShortName] = c
+            return c
         end
     end
     return nil
@@ -264,14 +273,14 @@ end
 -- ---------- stats / state readers ----------
 
 local function pos(actor)
-    if not actor or not actor:IsValid() then return nil end
+    if not actor then return nil end
     local ok, v = pcall(function() return actor:K2_GetActorLocation() end)
     if not ok or not v then return nil end
     return { x = math.floor(v.X + 0.5), y = math.floor(v.Y + 0.5), z = math.floor(v.Z + 0.5) }
 end
 
 local function statComp(actor)
-    if not actor or not actor:IsValid() then return nil end
+    if not actor then return nil end
     local cached = statsByOwner[actor]
     if cached and cached:IsValid() then return cached end
     cached = findComponent(actor, CLS_STATS_COMP)
@@ -342,7 +351,7 @@ end
 
 local invincibleLogged = false
 local function tuneCompanion()
-    if not (companion and companion:IsValid()) then return end
+    if not companion then return end
     -- Native invincibility flag (SifuCoop: AFightingCharacter::BPF_SetInvincibility)
     local okI, errI = pcall(function() companion:BPF_SetInvincibility(true) end)
     if not invincibleLogged then
@@ -454,7 +463,7 @@ local function ensureGunProp()
         log("gun asset " .. GUN_MESH .. " -> " .. tostring(gunMesh ~= false))
     end
     if not gunMesh then return end
-    if gunActor and gunActor:IsValid() then return end
+    if gunActor then return end
     local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
     local world = playerPawn:GetWorld()
     local cls = StaticFindObject("/Script/Engine.StaticMeshActor")
@@ -469,12 +478,12 @@ local function ensureGunProp()
         return world:SpawnActor(cls, { X = p.X, Y = p.Y, Z = p.Z },
             { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 })
     end)
-    if not (ok and actor and actor:IsValid()) then
+    if not (ok and actor) then
         log("gun prop spawn failed")
         return
     end
     local smc = actor.StaticMeshComponent
-    if smc and smc:IsValid() then
+    if smc then
         pcall(function() smc:SetStaticMesh(gunMesh) end)
         pcall(function() smc:SetCollisionEnabled(0) end)
     end
@@ -578,12 +587,12 @@ end
 local spawnPollLogged = false
 local nextSpawnPollAt = 0
 local function pollSpawner()
-    if companion or not (companionSpawner and companionSpawner:IsValid()) then return end
+    if companion or not companionSpawner then return end
     if tickCount < nextSpawnPollAt then return end -- ~2s cadence; BPF may be expensive
     nextSpawnPollAt = tickCount + 16
     if not spawnPollLogged then spawnPollLogged = true log("polling BPF_GetSpawnedAI") end
     local ok, pawn = pcall(function() return companionSpawner:BPF_GetSpawnedAI() end)
-    if ok and pawn and pawn:IsValid() then
+    if ok and pawn then
         companion = pawn
         flipToAlly(companion)
         applyMesh(companion)
@@ -593,12 +602,12 @@ local function pollSpawner()
 end
 
 local function despawnCompanion()
-    if companion and companion:IsValid() then
+    if companion then
         local comp = findComponent(companion, CLS_FIGHTING_COMP)
         if comp then pcall(function() comp:BPF_UnspawnCarriedProps() end) end
         pcall(function() companion:K2_DestroyActor() end)
     end
-    if companionSpawner and companionSpawner:IsValid() then
+    if companionSpawner then
         pcall(function() companionSpawner:BPF_UnSpawnAIDelayed() end)
         pcall(function() companionSpawner:K2_DestroyActor() end)
     end
@@ -634,7 +643,7 @@ function handlers.dismiss() enabled = false despawnCompanion() return { ok = tru
 function handlers.spawn() enabled = true spawnCompanion() return { ok = true } end
 function handlers.recall()
     enabled = true
-    if companion and companion:IsValid() and playerPawn then
+    if companion and playerPawn then
         local p = playerPawn:K2_GetActorLocation()
         pcall(function() companion:K2_SetActorLocation({ X = p.X + 120.0, Y = p.Y, Z = p.Z }, false, nil, false) end)
         mode = "follow"
@@ -665,7 +674,7 @@ function handlers.anim(c)
     return { ok = false, detail = "anim not wired yet (need montage/sequence asset names)" }
 end
 function handlers.heal(c)
-    if not (companion and companion:IsValid() and statHealthIndex) then
+    if not (companion and statHealthIndex) then
         return { ok = false, detail = "no companion or health stat unknown" }
     end
     local amount = tonumber(c.amount) or INVINCIBLE_HP
@@ -682,7 +691,7 @@ local function applyCommand(c)
 end
 
 local function followStep()
-    if not (companion and companion:IsValid() and playerPawn) then return end
+    if not (companion and playerPawn) then return end
     local p = playerPawn:K2_GetActorLocation()
     local q = companion:K2_GetActorLocation()
     local dx, dy = p.X - q.X, p.Y - q.Y
@@ -812,7 +821,7 @@ local function buildState()
             debug = debugInfo,
         },
     }
-    if companion and companion:IsValid() then
+    if companion then
         state.ped = { health = healthOf(companion), pos = pos(companion), mode = mode }
     end
     if #lastActionResult > 0 then
@@ -878,11 +887,16 @@ local function gameTick()
         latestState = { context = { source = "sifu", debug = debugInfo } }
         return
     end
-    if companion and not companion:IsValid() then
-        companion = nil
-        companionTuned = false
-        pendingEvents[#pendingEvents + 1] = { type = "ped_down" }
-        if enabled then autoSpawnAt = tickCount + RESPAWN_DELAY end
+    -- Death check via health comp: IsValid() lies about spawned actors.
+    if companion then
+        local hc = healthComp(companion)
+        local okD, dead = hc and pcall(function() return hc:IsDead() end)
+        if okD and dead then
+            companion = nil
+            companionTuned = false
+            pendingEvents[#pendingEvents + 1] = { type = "ped_down" }
+            if enabled then autoSpawnAt = tickCount + RESPAWN_DELAY end
+        end
     end
     pollSpawner()
     if enabled and not companion and not companionSpawner then
@@ -936,7 +950,7 @@ RegisterKeyBind(VK_F9, function()
 end)
 RegisterKeyBind(VK_F10, function()
     ExecuteInGameThread(function()
-        if companion and companion:IsValid() then handlers.recall({})
+        if companion then handlers.recall({})
         else enabled = true spawnCompanion() end
     end)
 end)
