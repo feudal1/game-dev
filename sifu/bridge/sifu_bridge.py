@@ -48,6 +48,12 @@ def write_commands(runtime_dir, commands):
     with open(tmp, "w", encoding="utf-8") as f:
         f.write("return " + lua_literal(list(commands)) + "\n")
     os.replace(tmp, path)
+    # Native (dsound.dll) companion reads plain JSON instead of Lua syntax.
+    jpath = os.path.join(runtime_dir, "commands.json")
+    jtmp = jpath + ".tmp"
+    with open(jtmp, "w", encoding="utf-8") as f:
+        json.dump(list(commands), f, ensure_ascii=False)
+    os.replace(jtmp, jpath)
 
 
 def post_state(port, payload, timeout=125.0):
