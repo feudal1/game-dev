@@ -276,8 +276,13 @@ local function findLiveSpawner()
     if tickCount - spawnerCachedAt < 500 then return cachedSpawner end -- ~60s cache
     spawnerCachedAt = tickCount
     cachedSpawner = nil
+    if not actorUClass then actorUClass = StaticFindObject("/Script/Engine.Actor") end
     for _, s in pairs(FindAllOf("AISpawner") or {}) do
-        local okV, valid = pcall(function() return s:IsValid() end)
+        -- FindAllOf can match non-actor objects (menu widgets named
+        -- "*AISpawner*"); calling BPF_* on a widget = wild-pointer crash.
+        local okV, valid = pcall(function()
+            return s:IsValid() and (not actorUClass or s:IsA(actorUClass))
+        end)
         if okV and valid then cachedSpawner = s break end
     end
     return cachedSpawner
