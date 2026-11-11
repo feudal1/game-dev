@@ -105,19 +105,19 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
     SetInvincible(pawn, true);
     SC_LOG("companion: invincibility ON");
 
-    // Companion gets its own mesh (SK_W_Orig, a second asset sharing the same
-    // Base_skeleton) so player and companion keep different models even when a
-    // mod pak replaces SK_W_MainChar_01 globally. The asset is not referenced by
-    // anything at runtime, so load it explicitly if it is not resident yet.
+    // Companion uses the base-game male protagonist mesh SK_M_MainChar_01 so
+    // it always differs from the (modded) female player model, with its own
+    // M materials/textures/physics resolved from the base pak. It may not be
+    // resident at runtime, so load it explicitly if FindObject misses.
     ue::UObject* mesh_comp = ue::GetSkeletalMeshComponent(pawn);
     const wchar_t* kMeshPath =
-        L"/Game/Characters/MainChar/W/Meshes/Orig/SK_W_Orig.SK_W_Orig";
-    ue::UObject* wanzhao = ue::FindObjectByPath(kMeshPath);
-    if (!wanzhao) {
+        L"/Game/Characters/MainChar/M/Meshes/SK_M_MainChar_01.SK_M_MainChar_01";
+    ue::UObject* male_mesh = ue::FindObjectByPath(kMeshPath);
+    if (!male_mesh) {
         // Header dump (V_1.27_6703): TSoftObjectPtr is 0x28 = FSoftObjectPath
         // {FName AssetPathName @0, FString SubPathString @8} + 16B tail
         // (WeakPtr etc). ReturnValue lands at offset 0x28. Zero the tail.
-        static wchar_t kSubPath[] = L"SK_W_Orig";
+        static wchar_t kSubPath[] = L"SK_M_MainChar_01";
         struct LoadAssetParams {
             ue::FName path;
             const wchar_t* sub_data;
@@ -127,84 +127,31 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
             ue::UObject* ReturnValue;
         } lap = {};
         ue::MakeFName(
-            L"/Game/Characters/MainChar/W/Meshes/Orig/SK_W_Orig", &lap.path);
+            L"/Game/Characters/MainChar/M/Meshes/SK_M_MainChar_01", &lap.path);
         lap.sub_data = kSubPath;
-        lap.sub_num = 10;
-        lap.sub_max = 10;
+        lap.sub_num = 17;
+        lap.sub_max = 17;
         ue::UObject* kismet = ue::FindObjectByPath(
             L"/Script/Engine.Default__KismetSystemLibrary");
         if (kismet && ue::CallFunction(kismet, L"LoadAsset_Blocking", &lap)) {
-            wanzhao = lap.ReturnValue;
+            male_mesh = lap.ReturnValue;
             SC_LOG("companion: LoadAsset_Blocking -> %p",
-                   static_cast<void*>(wanzhao));
+                   static_cast<void*>(male_mesh));
         }
     }
-    if (!wanzhao) {
-        // Fallback: the pak ships a tiny loader map whose SkeletalMeshActor
-        // references SK_W_Orig, so streaming it in makes the mesh resident.
-        struct LatentInfo {
-            std::int32_t linkage;
-            std::int32_t uuid;
-            ue::FName exec_function;
-            ue::UObject* callback_target;
-        };
-        // LoadStreamLevel(World, FName, bMakeVisible, bShouldBlock, LatentInfo)
-        struct LoadStreamParams {
-            ue::UObject* world_context;
-            ue::FName level_name;
-            bool make_visible;
-            bool block;
-            LatentInfo latent;
-        };
-        // UnloadStreamLevel(World, FName, LatentInfo, bShouldBlockOnUnload)
-        struct UnloadStreamParams {
-            ue::UObject* world_context;
-            ue::FName level_name;
-            LatentInfo latent;
-            bool block;
-        };
-        ue::UObject* world = ue::GetWorld();
-        ue::UObject* gs = ue::FindObjectByPath(
-            L"/Script/Engine.Default__GameplayStatics");
-        const wchar_t* kLevelNames[] = {
-            L"/Game/Characters/MainChar/W/Meshes/Orig/W_OrigLoader",
-            L"W_OrigLoader",
-        };
-        for (const wchar_t* lvl : kLevelNames) {
-            if (!world || !gs) break;
-            LoadStreamParams sp = {};
-            sp.world_context = world;
-            ue::MakeFName(lvl, &sp.level_name);
-            sp.make_visible = true;
-            sp.block = true;
-            if (ue::CallFunction(gs, L"LoadStreamLevel", &sp)) {
-                wanzhao = ue::FindObjectByPath(kMeshPath);
-                SC_LOG("companion: LoadStreamLevel(%ls) mesh=%p", lvl,
-                       static_cast<void*>(wanzhao));
-                if (wanzhao) break;
-            }
-        }
-        if (world && gs) {
-            UnloadStreamParams un = {};
-            un.world_context = world;
-            ue::MakeFName(kLevelNames[0], &un.level_name);
-            un.block = true;
-            ue::CallFunction(gs, L"UnloadStreamLevel", &un);
-        }
-    }
-    if (mesh_comp && wanzhao) {
+    if (mesh_comp && male_mesh) {
         struct SetMeshParams {
             ue::UObject* NewMesh;
             bool bReinitPose;
-        } mp = {wanzhao, true};
+        } mp = {male_mesh, true};
         if (ue::CallFunction(mesh_comp, L"SetSkeletalMesh", &mp)) {
-            SC_LOG("companion: mesh swapped to SK_W_Orig (wanzhao)");
+            SC_LOG("companion: mesh swapped to SK_M_MainChar_01");
         } else {
             SC_LOG("companion: SetSkeletalMesh did not dispatch");
         }
     } else {
         SC_LOG("companion: mesh swap skipped (comp=%p asset=%p)",
-               static_cast<void*>(mesh_comp), static_cast<void*>(wanzhao));
+               static_cast<void*>(mesh_comp), static_cast<void*>(male_mesh));
     }
 
     // Movement component only ticks once a controller exists; then stop the
