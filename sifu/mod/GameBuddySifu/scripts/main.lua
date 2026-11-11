@@ -910,13 +910,26 @@ RegisterKeyBind(0x05, function() -- mouse XButton1 (side button) also fires
     ExecuteInGameThread(shootStep)
 end)
 
+-- Loading/transition gate: queueing ExecuteInGameThread callbacks while the
+-- engine streams a map appears to deadlock the load (freeze exactly at level
+-- entry). ClientRestart is a UFunction the stock CheatManagerEnablerMod hooks
+-- successfully — use it as the "level entered" signal, plus an 8s margin.
+local levelReadyAt = math.huge
+local okHook = pcall(RegisterHook, "/Script/Engine.PlayerController:ClientRestart", function()
+    levelReadyAt = os.time() + 8
+    log("ClientRestart -> game-thread pump armed (+8s)")
+end)
+log("ClientRestart hook ok=" .. tostring(okHook))
+
 -- Game-thread pump: commands, state collection, follow steering, aim dot.
 -- NB: LoopAsync STOPS when the callback returns true — must return false.
 LoopAsync(120, function()
-    ExecuteInGameThread(function()
-        local ok, err = pcall(gameTick)
-        if not ok then log("gameTick: " .. tostring(err)) end
-    end)
+    if os.time() >= levelReadyAt then
+        ExecuteInGameThread(function()
+            local ok, err = pcall(gameTick)
+            if not ok then log("gameTick: " .. tostring(err)) end
+        end)
+    end
     return false
 end)
 
@@ -935,4 +948,5 @@ end)
 
 os.execute('mkdir "' .. RUNTIME_DIR .. '" 2>nul')
 os.remove(LOG_FILE)
+latestState = { context = { source = "sifu", debug = { boot = true } } }
 log("loaded; runtime dir: " .. RUNTIME_DIR)
