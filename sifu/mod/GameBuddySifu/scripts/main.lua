@@ -1037,7 +1037,15 @@ local function gameTick()
             if enabled then autoSpawnAt = tickCount + RESPAWN_DELAY end
         end
     end
+    local prof = {}
+    local function mark(name, t0)
+        local ms = (os.clock() - t0) * 1000
+        if ms > 30 then prof[#prof + 1] = name .. "=" .. math.floor(ms) end
+        return os.clock()
+    end
+    local t = os.clock()
     pollForNewEnemy()
+    t = mark("poll", t)
     if enabled and not companion and not companionSpawner then
         if not autoSpawnAt then autoSpawnAt = tickCount + AUTO_SPAWN_DELAY end
         if tickCount >= autoSpawnAt then
@@ -1048,11 +1056,14 @@ local function gameTick()
             if companion then autoSpawnAt = nil end
         end
     end
+    t = mark("autoSpawn", t)
     if companion then
         autoSpawnAt = nil
         tuneCompanion()
     end
+    t = mark("tune", t)
     ensureGunProp()
+    t = mark("gun", t)
     if #pendingCommands > 0 then
         for _, c in ipairs(pendingCommands) do
             lastActionResult[#lastActionResult + 1] = applyCommand(c)
@@ -1060,6 +1071,7 @@ local function gameTick()
         pendingCommands = {}
     end
     if tickCount % 60 == 0 then probeStats(playerPawn) end -- rare: stat probing is 16 BPF calls
+    t = mark("probe", t)
     local hp = healthOf(playerPawn)
     if hp and lastPlayerHealth and lastPlayerHealth - hp >= 3 then
         pendingEvents[#pendingEvents + 1] = { type = "damage", who = "you", amount = lastPlayerHealth - hp }
@@ -1070,13 +1082,20 @@ local function gameTick()
         pendingEvents[#pendingEvents + 1] = { type = "damage", who = "ped", amount = lastPedHealth - chp }
     end
     lastPedHealth = chp or lastPedHealth
+    t = mark("health", t)
     followStep()
+    t = mark("follow", t)
     if tickCount % 8 == 0 then aimStep() end -- ~1Hz dot refresh; trace+debug draw per tick cost FPS
+    t = mark("aim", t)
     debugInfo.template = enemyTemplateClass and true or false
     debugInfo.spawnerQueued = companionSpawner ~= nil
     debugInfo.companion = companion and sName(companion) or false
     debugInfo.enabled = enabled
     latestState = buildState()
+    mark("state", t)
+    if #prof > 0 then
+        log("slow tick #" .. tickCount .. ": " .. table.concat(prof, " "))
+    end
 end
 
 -- Keybinds: F9 dumps debug info to mod.log. F10 spawn/recall, F11 master
