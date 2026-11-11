@@ -528,15 +528,44 @@ local function spawnCompanion(quiet)
         Translation = { X = p.X + 150.0, Y = p.Y, Z = p.Z },
         Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
     }
-    -- AAISpawner path removed: BPF_GetSpawnedAI deadlocks the game thread in
-    -- this UE4SS build. Direct spawn + SpawnDefaultController instead.
-    local ok, actor = pcall(function()
-        return world:SpawnActor(enemyTemplateClass,
-            { X = p.X + 150.0, Y = p.Y, Z = p.Z },
-            { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 })
-    end)
-    log("spawn direct ok=" .. tostring(ok) .. " actor=" .. tostring(actor))
-    if ok and actor then
+    -- world:SpawnActor returns a broken bare-AActor shell in this UE4SS build
+    -- (every method resolves to an uncallable stub). Probe the GameplayStatics
+    -- deferred-spawn path SifuCoop uses until one yields a real character.
+    local vec = { X = p.X + 150.0, Y = p.Y, Z = p.Z }
+    local rot = { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 }
+    local xf = { Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 },
+                 Translation = vec, Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 } }
+    local function className(a)
+        local okN, n = pcall(function() return a:GetClass():GetFullName() end)
+        return okN and tostring(n) or nil
+    end
+    local tries = {
+        { "gs:SpawnActor(pw,cls,xf,true,pw)", function()
+            return gs:SpawnActor(playerPawn, enemyTemplateClass, xf, true, playerPawn) end },
+        { "gs:BeginSpawning+Finish", function()
+            local a = gs:BeginSpawningActorFromClass(playerPawn, enemyTemplateClass, xf, false, playerPawn)
+            if a then pcall(function() gs:FinishSpawningActor(a, xf) end) end
+            return a end },
+        { "gs:BeginDeferred+Finish", function()
+            local a = gs:BeginDeferredActorSpawnFromClass(playerPawn, enemyTemplateClass, xf, 0, playerPawn)
+            if a then pcall(function() gs:FinishSpawningActor(a, xf) end) end
+            return a end },
+        { "world:SpawnActor(cls,vec,rot)", function()
+            return world:SpawnActor(enemyTemplateClass, vec, rot) end },
+    }
+    local actor = nil
+    for _, t in ipairs(tries) do
+        local okT, a = pcall(t[2])
+        local cn = okT and a and className(a) or nil
+        log("spawn try " .. t[1] .. " ok=" .. tostring(okT) .. " class=" .. tostring(cn))
+        if okT and a then
+            if cn and not cn:find("/Script/Engine.Actor") then
+                actor = a break
+            end
+            pcall(function() a:K2_DestroyActor() end) -- reject bare-AActor shells
+        end
+    end
+    if actor then
         local okC, errC = pcall(function() actor:SpawnDefaultController() end)
         log("SpawnDefaultController ok=" .. tostring(okC) .. " " .. tostring(errC))
         companion = actor
@@ -643,18 +672,21 @@ end
 
 local function followStep()
     if not (companion and playerPawn) then return end
-    local p = playerPawn:K2_GetActorLocation()
-    local q = companion:K2_GetActorLocation()
+    local okP, p = pcall(function() return playerPawn:K2_GetActorLocation() end)
+    local okQ, q = pcall(function() return companion:K2_GetActorLocation() end)
+    if not (okP and okQ and p and q) then return end
     local dx, dy = p.X - q.X, p.Y - q.Y
     local dist = math.sqrt(dx * dx + dy * dy)
     if mode == "follow" and dist > 2500 then
-        companion:K2_SetActorLocation({ X = p.X + 120.0, Y = p.Y, Z = p.Z }, false, nil, false)
+        pcall(function()
+            companion:K2_SetActorLocation({ X = p.X + 120.0, Y = p.Y, Z = p.Z }, false, nil, false)
+        end)
         return
     end
     if tickCount < moveReissueAt then return end
     moveReissueAt = tickCount + 12 -- ~1.5s at ~120ms ticks
-    local ctrl = companion.Controller
-    if not (ctrl and ctrl:IsValid()) then return end
+    local okC, ctrl = pcall(function() return companion.Controller end)
+    if not (okC and ctrl) then return end
     if mode == "stop" then
         pcall(function() ctrl:StopMovement() end)
     elseif mode == "follow" and dist > 300 then
