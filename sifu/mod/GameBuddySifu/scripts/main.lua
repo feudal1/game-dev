@@ -52,6 +52,8 @@ local adoptIgnore = nil -- set of pre-existing enemies; new actor -> companion
 local adoptSince = 0
 local playerClassForClone = nil -- playerPawn:GetClass(), for clone detection
 local secondController = nil -- GameplayStatics:CreatePlayer result (SifuCoop path)
+local createPlayerTried = false -- one-shot per level; retrying every 15s hitched the game
+local spawnTricksTried = false -- summon+spawner probe loop, same reason
 local enemyTemplateClass = nil -- UClass captured from a live enemy
 local statHealthIndex = nil
 local statNameByIndex = {}     -- ECharacterStat value -> display name
@@ -602,28 +604,37 @@ local function spawnCompanion(quiet)
             end
         end
     end
+    -- One-shot tricks per spawnCompanion call → per level: CreatePlayer,
+    -- `summon` and the spawner-probe loop each cost a visible hitch, and they
+    -- either work the first time or never. The armed spawner stays armed.
+    if spawnTricksTried then return end
+    spawnTricksTried = true
     local pc = FindFirstOf("PlayerController")
     -- SifuCoop's PROVEN route on this exact build: GameplayStatics:CreatePlayer
     -- makes a real second PlayerController + a full BP_FightingPlayer_C body.
     -- (real_second_player=1 in the PVP pack). gs: must be the CDO
     -- (Default__GameplayStatics) — earlier gs:* "function:" errors were from
     -- calling on the wrong object or functions this build lacks.
-    if not secondController then
+    if not secondController and not createPlayerTried then
+        createPlayerTried = true
         local gs = gsObj or StaticFindObject("/Script/Engine.Default__GameplayStatics")
         if gs then
             pcall(function() gs:SetForceDisableSplitscreen(playerPawn, true) end)
             log("calling gs:CreatePlayer(world, 1, true)")
             local okCP, pc2 = pcall(function() return gs:CreatePlayer(playerPawn, 1, true) end)
             log("CreatePlayer ok=" .. tostring(okCP) .. " pc2=" .. tostring(pc2))
-            if okCP and pc2 then
-                -- IsValid() is a false-negative on freshly created objects in
-                -- this UE4SS build; GetAddress()~=0 is the honest check.
-                local okA, addr = pcall(function() return pc2:GetAddress() end)
+            -- SifuCoop checks GetPlayerController(index=1), not the return
+            -- value — the returned wrapper may be dead even on success.
+            local okV, pc1 = pcall(function() return gs:GetPlayerController(playerPawn, 1) end)
+            log("GetPlayerController(1) ok=" .. tostring(okV) .. " -> " .. tostring(pc1))
+            local cand = (okV and pc1) or (okCP and pc2) or nil
+            if cand then
+                local okA, addr = pcall(function() return cand:GetAddress() end)
                 if okA and addr ~= 0 then
-                    secondController = pc2
+                    secondController = cand
                     log("second controller live at 0x" .. string.format("%x", addr))
                 else
-                    log("CreatePlayer returned dead wrapper addr=" .. tostring(addr))
+                    log("second controller candidate dead addr=" .. tostring(addr))
                 end
             end
         end
@@ -683,18 +694,20 @@ local function pollForNewEnemy()
             if not found and not adoptIgnore[o] then found = o end
         end)
     end
-    if not found and playerClassForClone and adoptIgnore then
-        -- A spawned player clone is NOT an "enemy" — eachEnemy's filter drops
-        -- it. Scan actors for a second instance of the player's class.
+    if not found and playerClassForClone then
+        -- A second player-class pawn (CreatePlayer body or armed-spawner
+        -- clone) is NOT an "enemy" — scan the player's own class. Cheap:
+        -- GetAllActorsOfClass on a class with ~1-2 instances. Runs past the
+        -- adopt window since the GameMode may deliver the pawn late.
         local gs = gsObj or StaticFindObject("/Script/Engine.Default__GameplayStatics")
         local w = playerPawn and playerPawn:IsValid() and playerPawn:GetWorld()
         if gs and w then
             local okA, actors = pcall(function() return gs:GetAllActorsOfClass(w, playerClassForClone) end)
             if okA and actors then
                 for _, o in pairs(actors) do
-                    if o ~= playerPawn and not adoptIgnore[o] and not found then
-                        local okV, valid = pcall(function() return o:IsValid() end)
-                        if okV and valid then found = o end
+                    if o ~= playerPawn and not (adoptIgnore and adoptIgnore[o]) and not found then
+                        local okA2, addr = pcall(function() return o:GetAddress() end)
+                        if okA2 and addr ~= 0 then found = o end
                     end
                 end
             end
@@ -968,6 +981,9 @@ local function gameTick()
         log("player pawn: " .. debugInfo.player)
         settleAt = tickCount + 40 -- ~10s quiet period while the level streams
         templatesCaptured = false
+        createPlayerTried = false
+        spawnTricksTried = false
+        secondController = nil
     end
     if settleAt then
         if tickCount < settleAt then
