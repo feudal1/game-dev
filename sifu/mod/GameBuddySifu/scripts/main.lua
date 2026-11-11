@@ -927,7 +927,7 @@ local function gameTick()
         end
         debugInfo.player = sName(playerPawn)
         log("player pawn: " .. debugInfo.player)
-        settleAt = tickCount + 80 -- ~10s quiet period while the level streams
+        settleAt = tickCount + 40 -- ~10s quiet period while the level streams
         templatesCaptured = false
     end
     if settleAt then
@@ -988,7 +988,7 @@ local function gameTick()
         if tickCount >= autoSpawnAt then
             -- On failure (e.g. no enemy in a safe room) wait ~15s, not 2s —
             -- the world scan per attempt was causing visible stutter.
-            autoSpawnAt = tickCount + 120
+            autoSpawnAt = tickCount + 60
             spawnCompanion(true)
             if companion then autoSpawnAt = nil end
         end
@@ -1004,7 +1004,7 @@ local function gameTick()
         end
         pendingCommands = {}
     end
-    if tickCount % 20 == 0 then probeStats(playerPawn) end -- 16 BPF calls/tick = stutter
+    if tickCount % 60 == 0 then probeStats(playerPawn) end -- rare: stat probing is 16 BPF calls
     local hp = healthOf(playerPawn)
     if hp and lastPlayerHealth and lastPlayerHealth - hp >= 3 then
         pendingEvents[#pendingEvents + 1] = { type = "damage", who = "you", amount = lastPlayerHealth - hp }
@@ -1016,7 +1016,7 @@ local function gameTick()
     end
     lastPedHealth = chp or lastPedHealth
     followStep()
-    if tickCount % 2 == 0 then aimStep() end -- half-rate aim trace, still ~4Hz dot
+    if tickCount % 8 == 0 then aimStep() end -- ~1Hz dot refresh; trace+debug draw per tick cost FPS
     debugInfo.template = enemyTemplateClass and true or false
     debugInfo.spawnerQueued = companionSpawner ~= nil
     debugInfo.companion = companion and sName(companion) or false
@@ -1068,7 +1068,7 @@ log("ClientRestart hook ok=" .. tostring(okHook))
 
 -- Game-thread pump: commands, state collection, follow steering, aim dot.
 -- NB: LoopAsync STOPS when the callback returns true �?must return false.
-LoopAsync(120, function()
+LoopAsync(250, function()
     if os.time() >= levelReadyAt then
         ExecuteInGameThread(function()
             local ok, err = pcall(gameTick)
