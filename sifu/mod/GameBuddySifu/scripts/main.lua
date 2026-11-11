@@ -65,6 +65,8 @@ local rtCooldown = 0           -- autofire gate while RT held
 local rtLogged = false
 local enabled = true
 local autoSpawnAt = nil
+local settleAt = nil          -- post-pawn quiet period (no scans/loads while level streams)
+local templatesCaptured = false
 local mode = "follow"       -- follow | goto | stop | attack
 local gotoTarget = nil
 local lastPlayerHealth = nil
@@ -810,6 +812,21 @@ local function gameTick()
         end
         debugInfo.player = sName(playerPawn)
         log("player pawn: " .. debugInfo.player)
+        settleAt = tickCount + 80 -- ~10s quiet period while the level streams
+        templatesCaptured = false
+    end
+    if settleAt then
+        if tickCount < settleAt then
+            -- Blocking calls during level streaming (LoadAsset, FindAllOf,
+            -- actor spawn) can deadlock on the async-loading lock — stay quiet.
+            debugInfo.settle = settleAt - tickCount
+            latestState = { context = { source = "sifu", debug = debugInfo } }
+            return
+        end
+        settleAt = nil
+    end
+    if not templatesCaptured then
+        templatesCaptured = true
         captureTemplates()
         log("enemy template: " .. tostring(enemyTemplateClass and sName(enemyTemplateClass)) ..
             " healthIdx=" .. tostring(statHealthIndex) ..
