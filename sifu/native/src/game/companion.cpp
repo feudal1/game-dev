@@ -278,10 +278,18 @@ void Drive(ue::UObject* player) {
         target = {static_cast<float>(g_goto.X), static_cast<float>(g_goto.Y),
                   static_cast<float>(g_goto.Z)};
     } else if (g_mode == Mode::Follow) {
-        // Follow 150cm behind the player's facing direction.
-        const float rad = prot.Yaw * 3.14159265f / 180.f;
-        target.X = pp.X - 150.f * cosf(rad);
-        target.Y = pp.Y - 150.f * sinf(rad);
+        // Hold a 1.8m ring on the companion's CURRENT side of the player.
+        // Recomputing the target from player yaw every frame made the body
+        // orbit whenever the player spun in place; anchoring to the
+        // companion's own bearing keeps it planted until the player walks away.
+        float ox = cp.X - pp.X, oy = cp.Y - pp.Y;
+        float od = sqrtf(ox * ox + oy * oy);
+        if (od < 1.f) { // dead-centre: default to behind the player
+            const float rad = prot.Yaw * 3.14159265f / 180.f;
+            ox = -cosf(rad); oy = -sinf(rad); od = 1.f;
+        }
+        target.X = pp.X + ox / od * 180.f;
+        target.Y = pp.Y + oy / od * 180.f;
     } else { // Stop
         WritePresentationVelocity(g_ptargets, ue::FVector{});
         SetPresentationVelocity(g_companion, ue::FVector{});
