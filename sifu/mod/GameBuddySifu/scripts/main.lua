@@ -46,6 +46,8 @@ local playerPawn = nil      -- UObject, game thread only
 local companion = nil       -- UObject, game thread only
 local companionSpawner = nil
 local companionTuned = false
+local spawnDiagLogged = false
+local templateClassPath = nil
 local enemyTemplateClass = nil -- UClass captured from a live enemy
 local statHealthIndex = nil
 local statNameByIndex = {}     -- ECharacterStat value -> display name
@@ -555,18 +557,22 @@ local function spawnCompanion(quiet)
         if okV and valid then return a end
         return nil -- never touch members on an invalid object: hard AV
     end
+    -- Diagnose once: what class did captureTemplates actually give us?
+    -- A SKEL_/REINST_ class is unspawnable — refetch via StaticFindObject.
+    if not spawnDiagLogged then
+        spawnDiagLogged = true
+        local okCN, cn = pcall(function() return enemyTemplateClass:GetFullName() end)
+        templateClassPath = okCN and cn and tostring(cn):gsub("^%S+%s+", "") or nil
+        log("template class name=" .. tostring(okCN and cn) .. " path=" .. tostring(templateClassPath))
+    end
+    local reCls = templateClassPath and StaticFindObject(templateClassPath)
+    local baseCls = StaticFindObject("/Script/Engine.Actor")
     local tries = {
-        { "gs:BeginDeferred(coll=1)", function()
-            local a = gs:BeginDeferredActorSpawnFromClass(playerPawn, enemyTemplateClass, xf, 1, playerPawn)
-            if a then pcall(function() gs:FinishSpawningActor(a, xf) end) end
-            return a end },
-        { "gs:BeginSpawning(noFail=true)", function()
-            local a = gs:BeginSpawningActorFromClass(playerPawn, enemyTemplateClass, xf, true, playerPawn)
-            if a then pcall(function() gs:FinishSpawningActor(a, xf) end) end
-            return a end },
-        { "gs:SpawnActor", function()
-            return gs:SpawnActor(playerPawn, enemyTemplateClass, xf, true, playerPawn) end },
-        { "world:SpawnActor", function()
+        { "world:SpawnActor(Engine.Actor)", function() -- binding sanity check
+            return baseCls and world:SpawnActor(baseCls, vec, rot) end },
+        { "world:SpawnActor(cls by path)", function()
+            return reCls and world:SpawnActor(reCls, vec, rot) end },
+        { "world:SpawnActor(cls by GetClass)", function()
             return world:SpawnActor(enemyTemplateClass, vec, rot) end },
     }
     local actor = nil
