@@ -502,7 +502,9 @@ local function spawnCompanion(quiet)
                 { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 })
         end)
         log("spawn p1 ok=" .. tostring(ok) .. " spawner=" .. tostring(spawner))
-        if ok and spawner and spawner:IsValid() then
+        -- Freshly spawned actors report IsValid()==false in this UE4SS build;
+        -- trust a non-nil UObject instead.
+        if ok and spawner then
             companionSpawner = spawner
             pcall(function() spawner.m_SpawningClass = enemyTemplateClass end)
             if factionAlly ~= nil then pcall(function() spawner.m_eFaction = factionAlly end) end
@@ -521,7 +523,7 @@ local function spawnCompanion(quiet)
             { Pitch = 0.0, Yaw = 0.0, Roll = 0.0 })
     end)
     log("spawn p2 ok=" .. tostring(ok) .. " actor=" .. tostring(actor))
-    if ok and actor and actor:IsValid() then
+    if ok and actor then
         pcall(function() actor:SpawnDefaultController() end)
         companion = actor
         flipToAlly(companion)
