@@ -484,6 +484,17 @@ local function spawnCompanion(quiet)
         Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 },
     }
     -- Path 1: the game's own AAISpawner (correct brain init via AiSpawned hook).
+        if not spawnFnsLogged then
+        spawnFnsLogged = true
+        local g = gsObj or StaticFindObject("/Script/Engine.Default__GameplayStatics")
+        local w = playerPawn and playerPawn:IsValid() and playerPawn:GetWorld()
+        local function t(x) return x == nil and "nil" or type(x) end
+        log("spawn fns gs.BeginSpawning=" .. t(g and g.BeginSpawningActorFromClass)
+            .. " gs.BeginDeferred=" .. t(g and g.BeginDeferredActorSpawnFromClass)
+            .. " gs.FinishSpawning=" .. t(g and g.FinishSpawningActor)
+            .. " world.SpawnActor=" .. t(w and w.SpawnActor)
+            .. " gs.SpawnActor=" .. t(g and g.SpawnActor))
+    end
     local spawnerCls = StaticFindObject(CLS_AI_SPAWNER)
     if gs and world and spawnerCls then
         local ok, spawner = pcall(function()
