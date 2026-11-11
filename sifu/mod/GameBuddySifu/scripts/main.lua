@@ -75,6 +75,9 @@ local pendingCommands = {}  -- plain table queue, drained on game thread
 local latestState = nil     -- plain table, serialized by async writer
 local moveReissueAt = 0
 local tickCount = 0
+local nextPlayerScanAt = 0    -- throttle ForEachUObject scans (full GUObjectArray = expensive)
+local statsByOwner = setmetatable({}, { __mode = "k" }) -- actor -> StatsComponent cache
+local kslObj, gsObj = nil, nil -- cached CDO lookups
 local debugInfo = {}          -- plain table surfaced into state.context.debug
 
 -- ---------- log / file helpers (async-safe: plain strings only) ----------
@@ -192,18 +195,22 @@ local function isFightingChar(o)
 end
 
 local function findPlayer()
+    -- Cheap path first: PlayerController.Pawn — no full-object scan.
+    for _, pcName in ipairs({ "PlayerController", "SCPlayerController" }) do
+        local pc = FindFirstOf(pcName)
+        if pc and pc:IsValid() and pc.Pawn and pc.Pawn:IsValid() then return pc.Pawn end
+    end
+    -- Expensive fallback (runs only when the controller path fails and at most
+    -- every ~2s): scan all live objects for a player-controlled pawn.
+    if tickCount < nextPlayerScanAt then return nil end
+    nextPlayerScanAt = tickCount + 16
     local found = nil
     ForEachUObject(function(o)
         if found then return end
         local ok, isp = pcall(function() return o:IsPlayerControlled() end)
         if ok and isp and o:IsValid() then found = o end
     end)
-    if found then return found end
-    for _, pcName in ipairs({ "PlayerController", "SCPlayerController" }) do
-        local pc = FindFirstOf(pcName)
-        if pc and pc:IsValid() and pc.Pawn and pc.Pawn:IsValid() then return pc.Pawn end
-    end
-    return nil
+    return found
 end
 
 local function eachEnemy(fn)
@@ -236,7 +243,11 @@ end
 
 local function statComp(actor)
     if not actor or not actor:IsValid() then return nil end
-    return findComponent(actor, CLS_STATS_COMP)
+    local cached = statsByOwner[actor]
+    if cached and cached:IsValid() then return cached end
+    cached = findComponent(actor, CLS_STATS_COMP)
+    if cached then statsByOwner[actor] = cached end
+    return cached
 end
 
 local function statValue(stats, idx)
@@ -630,10 +641,11 @@ local function aimStep()
     -- Dot at the camera-center aim point via LineTraceSingle + DrawDebugSphere.
     local loc, fwd = cameraVectors()
     if not loc then return end
-    local ksl = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+    if not kslObj then kslObj = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary") end
+    if not gsObj then gsObj = StaticFindObject("/Script/Engine.Default__GameplayStatics") end
+    local ksl = kslObj
     if not ksl then return end
-    local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
-    local world = gs and gs:GetWorld() or (playerPawn and playerPawn:GetWorld())
+    local world = gsObj and gsObj:GetWorld() or (playerPawn and playerPawn:GetWorld())
     local stop = { X = loc.X + fwd.X * SHOT_RANGE, Y = loc.Y + fwd.Y * SHOT_RANGE, Z = loc.Z + fwd.Z * SHOT_RANGE }
     lastAimTarget = nil
     local point = { X = loc.X + fwd.X * 1500.0, Y = loc.Y + fwd.Y * 1500.0, Z = loc.Z + fwd.Z * 1500.0 }
