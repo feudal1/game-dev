@@ -194,11 +194,23 @@ local function isFightingChar(o)
     return ok and r
 end
 
+local charUClass = nil
+local function isRealCharacter(pawn)
+    -- Menu/boot maps contain a bare "Pawn" that is NOT the actual Sifu
+    -- character — gating on ACharacter avoids running any heavy work (asset
+    -- loads, object scans) against the startup puppet.
+    if not charUClass then charUClass = StaticFindObject("/Script/Engine.Character") end
+    if not charUClass then return true end
+    local ok, isa = pcall(function() return pawn:IsA(charUClass) end)
+    return ok and isa
+end
+
 local function findPlayer()
     -- Cheap path first: PlayerController.Pawn — no full-object scan.
     for _, pcName in ipairs({ "PlayerController", "SCPlayerController" }) do
         local pc = FindFirstOf(pcName)
-        if pc and pc:IsValid() and pc.Pawn and pc.Pawn:IsValid() then return pc.Pawn end
+        if pc and pc:IsValid() and pc.Pawn and pc.Pawn:IsValid()
+            and isRealCharacter(pc.Pawn) then return pc.Pawn end
     end
     -- Expensive fallback (only when the controller path fails): a full
     -- GUObjectArray scan takes seconds on the game thread, so cap it at one
@@ -209,7 +221,7 @@ local function findPlayer()
     ForEachUObject(function(o)
         if found then return end
         local ok, isp = pcall(function() return o:IsPlayerControlled() end)
-        if ok and isp and o:IsValid() then found = o end
+        if ok and isp and o:IsValid() and isRealCharacter(o) then found = o end
     end)
     return found
 end
