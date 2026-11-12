@@ -380,7 +380,7 @@ void DriveTo(ue::UObject* actor, const ue::FVector& target, const ue::FRotator& 
 // never swing at the player.
 void TryAttack(ue::UObject* enemy) {
     const DWORD now = GetTickCount();
-    if (now < g_next_attack_ms) return;
+    if (now < g_next_attack_ms && !CounterWindow()) return;
     if (!InjectReady()) {
         // Do NOT consume the swing window here -- the PlayOrder mirror in
         // fight.cpp fires real enemy orders before any template exists.
@@ -396,6 +396,7 @@ void TryAttack(ue::UObject* enemy) {
     // player's own attack rhythm even when it is not.
     g_next_attack_ms = now + 1100 + (GetTickCount() % 700);
     if (CompanionAttack(g_companion, enemy)) {
+        NoteSwing();
         snprintf(g_last_action, sizeof(g_last_action), "attack");
         static unsigned long long swings = 0;
         if (++swings <= 12) {
@@ -477,6 +478,24 @@ void Drive(ue::UObject* player) {
         InjectAnimPresentation(g_companion, ue::FVector{});
         if (fight_target) {
             TryAttack(fight_target);
+            // Stall provoker: a duel partner circling defensively produces
+            // no orders to mirror, so the bodyguard stares at it forever.
+            // Re-prod the aggro + ask the director to redistribute -- the
+            // incoming attack is exactly what feeds the counter window.
+            const DWORD last = LastSwingMs();
+            const DWORD now = GetTickCount();
+            if (last && now - last > 3500) {
+                static DWORD s_last_prod = 0;
+                if (now - s_last_prod > 2500) {
+                    s_last_prod = now;
+                    ProdTarget(g_companion, fight_target);
+                    static int stalls = 0;
+                    if (++stalls <= 12) {
+                        SC_LOG("fight: no swing for %lums -- prodded target",
+                               now - last);
+                    }
+                }
+            }
         } else if (g_mode == Mode::GoTo) {
             g_mode = Mode::Follow;
         }
@@ -554,7 +573,9 @@ void ApplyCommand(const bridge::Command& cmd, ue::UObject* player) {
 bool OrderReplayWindow() {
     if (!g_companion || g_mode != Mode::Fight) return false;
     const DWORD now = GetTickCount();
-    if (now < g_next_attack_ms) return false;
+    // A counter window lets the mirror answer an incoming attack right away;
+    // otherwise it shares the regular jittered cadence with TryAttack.
+    if (now < g_next_attack_ms && !CounterWindow()) return false;
     g_next_attack_ms = now + 1100 + (now % 700);
     return true;
 }

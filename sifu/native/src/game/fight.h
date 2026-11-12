@@ -1,5 +1,7 @@
 #pragma once
 
+#include <windows.h>
+
 #include <cstdint>
 
 #include "../ue/reflection.h"
@@ -55,5 +57,21 @@ void MaintainDirectorTarget(ue::UObject* actor);
 
 // Replay the captured player attack on `actor`, retargeted at `target`.
 bool CompanionAttack(ue::UObject* actor, ue::UObject* target);
+
+// Counter window: open for ~900ms after a hit/defense order lands on the
+// companion or its duel partner throws an attack -- the next swing may
+// bypass the regular cadence so it visibly answers being attacked.
+bool CounterWindow();
+
+// Last time any companion swing fired (mirror, own attack order, inject).
+// 0 = nothing this world.
+DWORD LastSwingMs();
+
+// Mark a swing fired from outside fight.cpp (inject path in companion.cpp).
+void NoteSwing();
+
+// Stall provoker: re-steer the duel partner's aggro + ask the director to
+// redistribute so a defensively circling enemy starts feeding orders again.
+void ProdTarget(ue::UObject* actor, ue::UObject* enemy);
 
 }

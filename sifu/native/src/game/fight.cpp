@@ -145,6 +145,32 @@ ue::UObject* g_companion_attack = nullptr;
 // Launch calls inside this window count as ours; anything outside came
 // from the game itself.
 DWORD g_inject_until_ms = 0;
+// Counter window: a hit/defense order landing on the companion -- or its
+// duel partner throwing an attack order -- opens a short window that lets
+// the next swing bypass the regular cadence, so it visibly answers attacks
+// instead of trading on a metronome. g_last_swing_ms drives the stall
+// provoker: an enemy circling defensively feeds the mirror nothing.
+DWORD g_counter_until_ms = 0;
+DWORD g_last_swing_ms = 0;
+
+bool IsReactionOrder(unsigned int type) {
+    switch (type) {
+        case 3:  // Hitted
+        case 58: // HittedGeneric
+        case 5:  // Avoided
+        case 65: // Deflected
+        case 2:  // ParryVictim
+        case 27: // FallFromPushed
+        case 30: // Reaction
+        case 10: // KnockedDown
+        case 11: // Dizzy
+        case 12: // Pushed
+        case 33: // AttackEnvVictim
+            return true;
+        default:
+            return false;
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Attack template capture (same layout orders.cpp uses: depth 0x40, tree 0x48,
@@ -586,6 +612,28 @@ unsigned char __fastcall PlayOrderHook(void* self, unsigned int order_type,
         SC_LOG("order: #%llu %s type=%u net=%p infos=%p", count, who, type,
                net_order_struct, play_order_infos);
     }
+    if (self == g_companion_actor) {
+        // Companion's own orders: an attack order IS a swing; a hit/defense
+        // reaction opens the counter window. Companion order-type telemetry
+        // stays on while we learn which reactions actually fire (the
+        // invincibility flag may suppress some).
+        static unsigned long long comp_orders = 0;
+        if (++comp_orders <= 60 && type != 37 /* Fidget -- floods */) {
+            SC_LOG("order: companion type=%u%s", type,
+                   IsReactionOrder(type) ? " [reaction]" : "");
+        }
+        if (type == 0) {
+            g_last_swing_ms = GetTickCount();
+            g_counter_until_ms = 0;
+        } else if (IsReactionOrder(type)) {
+            g_counter_until_ms = GetTickCount() + 900;
+        }
+    } else if (type == 0 && g_companion_actor && self == g_cached_enemy) {
+        // The companion's duel partner throwing an attack also arms the
+        // counter -- even when the hit itself produces no reaction order
+        // (invincibility suppresses damage, possibly reactions too).
+        g_counter_until_ms = GetTickCount() + 900;
+    }
     // Order mirror -- kept as plumbing only. Replaying the enemy's order
     // verbatim made the companion clone that exact swing; now the prepare
     // hook rewrites the action's move to a random repertoire pick (same
@@ -602,6 +650,7 @@ unsigned char __fastcall PlayOrderHook(void* self, unsigned int order_type,
         if (++mirrored <= 15) {
             SC_LOG("fight: mirrored enemy attack order -> companion (result=%u)", ok);
         }
+        if (ok) g_last_swing_ms = GetTickCount();
     }
     return g_original_play_order(self, order_type, net_order_struct,
                                  play_order_infos);
@@ -1143,6 +1192,22 @@ bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
                "presets viable without a captured template", pick.index);
     }
     return true;
+}
+
+bool CounterWindow() {
+    return static_cast<LONG>(GetTickCount() - g_counter_until_ms) < 0;
+}
+
+DWORD LastSwingMs() { return g_last_swing_ms; }
+
+void NoteSwing() { g_last_swing_ms = GetTickCount(); g_counter_until_ms = 0; }
+
+// Stall provoker: a duel partner circling defensively produces no orders to
+// mirror and the director may have nothing queued -- prod it into attacking
+// so the counter/mirror path gets a trigger again.
+void ProdTarget(ue::UObject* actor, ue::UObject* enemy) {
+    EngageTargetFor(actor, enemy); // internally gated to 2.5s/enemy
+    if (g_director_redistribute) g_director_redistribute(actor, true, 2);
 }
 
 }
