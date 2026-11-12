@@ -54,6 +54,11 @@ using StaticClassFn = void*(__fastcall*)();
 
 GetAllActorsFn g_get_all_actors = nullptr;
 StaticClassFn g_fighting_character_class = nullptr;
+// Sifu's own lock-on marker: hostiles carry a TargetableActorComponent,
+// the player and player-class clones do not. Faction is useless offline
+// (every FightingCharacter reports 0), so this is the real enemy test.
+using GetTargetableFn = ue::UObject*(__fastcall*)(const ue::UObject*);
+GetTargetableFn g_get_targetable = nullptr;
 TArrayRaw g_actors;
 // GetAllActorsOfClass walks the whole actor set and allocates, and re-filtering
 // the roster costs one K2_GetActorLocation (ProcessEvent) per actor -- doing
@@ -308,9 +313,14 @@ void InitFight(std::uintptr_t base) {
         g_fighting_character_class = reinterpret_cast<StaticClassFn>(
             base + offsets::AFightingCharacter_StaticClass);
     }
-    SC_LOG("fight: enemy roster %s",
+    if (offsets::UTargetableActorHelper_GetTargetableActorComponent != 0) {
+        g_get_targetable = reinterpret_cast<GetTargetableFn>(
+            base + offsets::UTargetableActorHelper_GetTargetableActorComponent);
+    }
+    SC_LOG("fight: enemy roster %s (targetable marker %s)",
            g_get_all_actors && g_fighting_character_class ? "available"
-                                                          : "UNAVAILABLE on this build");
+                                                          : "UNAVAILABLE on this build",
+           g_get_targetable ? "resolved" : "missing -- class-compare fallback");
 
     if (MH_Initialize() != MH_OK) {
         SC_LOG("fight: MH_Initialize failed -- attacks disabled");
@@ -397,14 +407,30 @@ void TickFight() {
     }
 }
 
+// Hostility test: the lock-on TargetableActorComponent is the game's own
+// "this can be fought" mark. Faction is useless offline (every actor reads
+// 0), so when the helper resolves we trust the component; otherwise fall
+// back to class identity -- anything not the player's class is fair game.
+bool IsHostileByMarker(ue::UObject* actor, ue::UObject* ex_a) {
+    if (g_get_targetable) {
+        return g_get_targetable(actor) != nullptr;
+    }
+    if (ex_a) {
+        const auto class_of = [](const ue::UObject* o) {
+            return *reinterpret_cast<void* const*>(
+                reinterpret_cast<std::uintptr_t>(o) + 0x10);
+        };
+        if (class_of(actor) == class_of(ex_a)) return false;
+    }
+    return true;
+}
+
 // Cheap revalidation: direct function pointers only, no ProcessEvent calls,
 // so it is safe to run on the cached target every tick.
-bool IsValidEnemy(ue::UObject* actor, ue::UObject* ex_a, ue::UObject* ex_b,
-                  int player_faction) {
+bool IsValidEnemy(ue::UObject* actor, ue::UObject* ex_a, ue::UObject* ex_b) {
     if (!actor || actor == ex_a || actor == ex_b) return false;
     if (!ue::IsValidObject(actor)) return false;
-    const int faction = GetFaction(actor);
-    if (player_faction >= 0 && faction >= 0 && faction == player_faction) return false;
+    if (!IsHostileByMarker(actor, ex_a)) return false;
     Fighter fighter = ResolveFighter(actor);
     if (fighter.health && (IsDead(fighter) || IsDown(fighter))) return false;
     return true;
@@ -414,14 +440,13 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
                               ue::UObject* ex_b, float max_dist) {
     if (!g_get_all_actors || !g_fighting_character_class) return nullptr;
 
-    const int player_faction = ex_a ? GetFaction(ex_a) : -1;
     const DWORD now = GetTickCount();
 
     // Fresh enough: ride the cached target while it still validates. A null
     // cache in the window means the last scan found nobody -- returning here
     // is what keeps enemy-free areas (the hideout) from rescanning per tick.
     if (now < g_next_roster_ms) {
-        if (g_cached_enemy && IsValidEnemy(g_cached_enemy, ex_a, ex_b, player_faction)) {
+        if (g_cached_enemy && IsValidEnemy(g_cached_enemy, ex_a, ex_b)) {
             return g_cached_enemy;
         }
         g_cached_enemy = nullptr;
@@ -437,7 +462,7 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
 
     ue::UObject* best = nullptr;
     float best_d = max_dist;
-    int total = 0, same_faction = 0, dead = 0, pooled = 0, too_far = 0, rejected = 0;
+    int total = 0, not_hostile = 0, dead = 0, pooled = 0, too_far = 0, rejected = 0;
     const int count = g_actors.num < 128 ? g_actors.num : 128;
     for (int i = 0; i < count; ++i) {
         ue::UObject* actor = static_cast<ue::UObject*>(g_actors.data[i]);
@@ -446,9 +471,8 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
             continue;
         }
         ++total;
-        const int faction = GetFaction(actor);
-        if (player_faction >= 0 && faction >= 0 && faction == player_faction) {
-            ++same_faction;
+        if (!IsHostileByMarker(actor, ex_a)) {
+            ++not_hostile;
             continue;
         }
         Fighter fighter = ResolveFighter(actor);
@@ -478,8 +502,8 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
         static DWORD last_empty_log = 0;
         if (now - last_empty_log > 10000) {
             last_empty_log = now;
-            SC_LOG("fight: scan empty -- actors=%d samefaction=%d dead=%d pooled=%d far=%d rejected=%d playerfaction=%d",
-                   total, same_faction, dead, pooled, too_far, rejected, player_faction);
+            SC_LOG("fight: scan empty -- actors=%d nothostile=%d dead=%d pooled=%d far=%d rejected=%d",
+                   total, not_hostile, dead, pooled, too_far, rejected);
         }
     }
     g_cached_enemy = best;
