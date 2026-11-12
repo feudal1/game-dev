@@ -435,11 +435,11 @@ void Drive(ue::UObject* player) {
         stop_dist = 160.f;
     } else if (g_mode == Mode::Fight) {
         // Bodyguard rule: chase the hostile nearest to the companion -- but
-        // only inside the duel bubble (~13m). A 25m reach had it sprinting
-        // across the hideout to enemies the player never engaged ("吸到怪"),
-        // and farther still pulled foreign encounters into the arena flag
-        // which locked the exit door.
-        fight_target = PickNearestEnemy(cp, player, g_companion, 1300.f);
+        // only inside the duel bubble (10m per user direction). A 25m reach
+        // had it sprinting across the hideout to enemies the player never
+        // engaged ("吸到怪"), and farther still pulled foreign encounters
+        // into the arena flag which locked the exit door.
+        fight_target = PickNearestEnemy(cp, player, g_companion, 1000.f);
         if (fight_target) {
             // Steer its aggro onto the companion so the pair actually duels
             // instead of both beating on whoever the player is fighting.
