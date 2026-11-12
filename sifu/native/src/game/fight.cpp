@@ -60,36 +60,6 @@ StaticClassFn g_fighting_character_class = nullptr;
 // (every FightingCharacter reports 0), so this is the real enemy test.
 using GetTargetableFn = ue::UObject*(__fastcall*)(const ue::UObject*);
 GetTargetableFn g_get_targetable = nullptr;
-// The actor-manager registration that makes a body selectable by enemy AI:
-// a spawned clone HAS a TargetableActorComponent but is never registered,
-// so enemy attack sweeps pass straight through it -- "怪打不到它".
-using RegisterTargetableFn = void(__fastcall*)(ue::UObject*);
-RegisterTargetableFn g_register_targetable = nullptr;
-// UAttackComponent::SetTarget -- the pointer the hit pipeline actually
-// resolves against. BPF_ForceEnemy only steers aggro; enemy swings kept
-// aiming at the player because THIS was never retargeted.
-using SetAttackTargetFn = void(__fastcall*)(ue::UObject*, ue::UObject*);
-SetAttackTargetFn g_set_attack_target = nullptr;
-
-// TWeakObjectPtr {index, serial} at UAttackComponent+0x6B4 is the current
-// attack victim; UObject+0xC holds the object's internal index.
-constexpr std::uintptr_t kAttackCompTarget = 0x6B4;
-std::int32_t InternalIndexOf(const ue::UObject* object) {
-    if (!object) return -1;
-    std::int32_t index = -1;
-    std::memcpy(&index,
-                reinterpret_cast<const std::uint8_t*>(object) + 0x0C,
-                sizeof(index));
-    return index;
-}
-std::int32_t AttackTargetIndexOf(const ue::UObject* attack_component) {
-    if (!attack_component) return -1;
-    std::int32_t index = -1, serial = 0;
-    const auto* bytes = reinterpret_cast<const std::uint8_t*>(attack_component);
-    std::memcpy(&index, bytes + kAttackCompTarget, sizeof(index));
-    std::memcpy(&serial, bytes + kAttackCompTarget + 4, sizeof(serial));
-    return (index < 0 || serial == 0) ? -1 : index;
-}
 StaticClassFn g_ai_fighting_class = nullptr;
 TArrayRaw g_actors;
 
@@ -228,22 +198,10 @@ struct MoveEntry {
     std::int32_t index;
     std::int32_t depth;
     ue::UObject* tree_obj = nullptr; // resolved lazily for selector matching
-    // Per-move delayed-action blob, captured THIS session when that exact
-    // move was prepared. Replaying a template from a DIFFERENT move with
-    // only index/depth patched kept the old montage/asset pointers -- the
-    // companion visibly replayed the last captured swing every time.
-    std::uint8_t blob[kDelayedActionSize] = {};
-    bool has_blob = false;
 };
 constexpr int kMaxMoves = 12;
 MoveEntry g_moves[kMaxMoves] = {};
 bool g_move_from_player[kMaxMoves] = {}; // player-taught moves get persisted
-// Deep combo links cannot launch standalone -- a depth-N action blob expects
-// the chain before it and PrepareToLaunchAttack rejects it cold. Count each
-// move's failures and retire it for the session at two strikes so the pick
-// converges on moves that actually fire ("只会出第一招": only depth-0 blobs
-// ever launched). Session-only, never persisted.
-int g_move_fails[kMaxMoves] = {};
 int g_move_count = 0;
 
 int FindMove(const char* tree, std::int32_t index, std::int32_t depth) {
@@ -407,38 +365,16 @@ extern "C" void* g_prepare_attack_trampoline = nullptr;
 // whatever) -- rewrite the action's move identity to a random repertoire
 // entry that lives on the action's SAME tree. The order pipeline stays
 // fully native, but the move that comes out is ours, not a clone.
-// Director-issued and other external orders reach the companion's attack
-// component with a game-built delayed action. Patching only the identity
-// triple left the action's animation payload untouched -- the swing still
-// played the order's own (often enemy-archetype) move: "好像有学怪的技能".
-// When a blob exists we now overwrite the WHOLE action with a repertoire
-// move's own captured action -- the order keeps its native cadence but the
-// content is always a player move. No blob yet -> identity patch fallback.
+// Borrowed enemy-tree attacks resolve their damage against the ENEMY
+// alliance, so a companion swing built on an enemy move lands as 0-damage
+// friendly fire -- "学怪物的招打到怪物身上不扣血". Player-taught moves are
+// the only entries proven to hurt enemies, so prefer them wholesale: the
+// whole (tree,index,depth) triple is rewritten, trees do not have to match.
 void MutateCompanionAction(void* delayed_action) {
+    if (g_move_count <= 0) return;
     auto* bytes = static_cast<std::uint8_t*>(delayed_action);
     auto* tree = *reinterpret_cast<ue::UObject**>(bytes + kOffsetTree);
-    // The companion's combo tree is overridden to the player's (see
-    // SetCompanionActor): an order action already built on that tree IS a
-    // real player move the game picked itself -- let it ride, it is the
-    // variety the blob path cannot supply. Only rewrite when the action
-    // still came in on some other (enemy/archetype) tree.
-    const Fighter cf = {g_companion_actor, nullptr, g_companion_attack, nullptr};
-    ue::UObject* own_combo = GetDefaultCombo(cf);
-    if (own_combo && tree == own_combo) {
-        static unsigned long long native_moves = 0;
-        if (++native_moves <= 15) {
-            std::int32_t idx = 0, dep = 0;
-            std::memcpy(&idx, bytes + kOffsetIndex, 4);
-            std::memcpy(&dep, bytes + kOffsetDepth, 4);
-            SC_LOG("fight: native player-tree order move index=0x%X depth=%d",
-                   idx, dep);
-        }
-        return;
-    }
-    if (g_move_count <= 0) return;
 
-    int with_blob[kMaxMoves];
-    int nb = 0;
     int player_moves[kMaxMoves];
     int np = 0;
     int matches[kMaxMoves];
@@ -449,38 +385,26 @@ void MutateCompanionAction(void* delayed_action) {
             MultiByteToWideChar(CP_UTF8, 0, g_moves[i].tree, -1, wide, 256);
             g_moves[i].tree_obj = ue::FindObjectByPath(wide);
         }
-        if (g_move_fails[i] >= 2) continue;
-        if (g_move_from_player[i] && g_moves[i].tree_obj) {
-            player_moves[np++] = i;
-            if (g_moves[i].has_blob) with_blob[nb++] = i;
-        } else if (n < kMaxMoves && g_moves[i].tree_obj == tree) {
-            matches[n++] = i;
-        }
+        if (g_move_from_player[i] && g_moves[i].tree_obj) player_moves[np++] = i;
+        else if (n < kMaxMoves && g_moves[i].tree_obj == tree) matches[n++] = i;
     }
 
     int pick = -1;
-    bool whole_blob = false;
-    if (nb > 0) {
-        pick = with_blob[NextRand() % nb];
-        whole_blob = true;
-    } else if (np > 0) pick = player_moves[NextRand() % np];
+    if (np > 0) pick = player_moves[NextRand() % np];
     else if (n > 0) pick = matches[NextRand() % n]; // cold start: any swing
     if (pick < 0) return;
 
     const MoveEntry& m = g_moves[pick];
-    if (whole_blob) {
-        std::memcpy(bytes, m.blob, kDelayedActionSize);
-    } else {
-        if (m.tree_obj != tree) {
-            *reinterpret_cast<ue::UObject**>(bytes + kOffsetTree) = m.tree_obj;
-        }
-        *reinterpret_cast<std::int32_t*>(bytes + kOffsetIndex) = m.index;
-        *reinterpret_cast<std::int32_t*>(bytes + kOffsetDepth) = m.depth;
+    const bool cross_tree = (m.tree_obj != tree);
+    if (cross_tree) {
+        *reinterpret_cast<ue::UObject**>(bytes + kOffsetTree) = m.tree_obj;
     }
+    *reinterpret_cast<std::int32_t*>(bytes + kOffsetIndex) = m.index;
+    *reinterpret_cast<std::int32_t*>(bytes + kOffsetDepth) = m.depth;
     static unsigned long long mutated = 0;
     if (++mutated <= 12) {
-        SC_LOG("fight: companion order move -> %s index=0x%X depth=%d",
-               whole_blob ? "blob" : "patched", m.index, m.depth);
+        SC_LOG("fight: companion order move -> repertoire index=0x%X depth=%d%s",
+               m.index, m.depth, cross_tree ? " (player tree)" : "");
     }
 }
 
@@ -515,47 +439,30 @@ extern "C" void on_prepare_attack(void* self, const void* delayed_action) {
 
     TryLoadSavedMove(); // cheap after first call; keeps the repertoire seeded
 
-    // Template blob only from components whose struct replays cleanly on
-    // the companion: the player and the companion itself (a player-class
-    // clone -- the game builds a real, live delayed action for it). Enemy
-    // prepares still feed the repertoire below but must NOT overwrite the
-    // template: their blobs were rejected 10/10 and clobbered the good one.
-    if (from_player) {
-        std::memcpy(g_attack_template, bytes, kDelayedActionSize);
-        g_have_template = true;
-        g_template_source = 2;
-    } else if (from_companion) {
-        std::memcpy(g_attack_template, bytes, kDelayedActionSize);
-        g_have_template = true;
-        if (g_template_source != 2) g_template_source = 3;
-    }
+    std::memcpy(g_attack_template, bytes, kDelayedActionSize);
+    g_have_template = true;
 
     const std::int32_t cap_index =
         *reinterpret_cast<const std::int32_t*>(bytes + kOffsetIndex);
     const std::int32_t cap_depth =
         *reinterpret_cast<const std::int32_t*>(bytes + kOffsetDepth);
 
+    // A player swing always upgrades the template source -- even when the
+    // move itself is already known (a borrowed blob may have armed first).
+    g_template_source = from_player ? 2 : (g_template_source == 0 ? 1 : g_template_source);
+
     // Fast dedup by pointer: the pathname walk below allocates an FString and
     // climbs the outer chain on every swing -- skip it when this exact
     // (tree,index,depth) is already in the repertoire.
-    int mi = -1;
+    bool known_move = false;
     for (int i = 0; i < g_move_count; ++i) {
         if (g_moves[i].tree_obj == tree && g_moves[i].index == cap_index &&
             g_moves[i].depth == cap_depth) {
-            mi = i;
+            known_move = true;
             break;
         }
     }
-    // Player captures only: stash the whole delayed action under the move so
-    // replays carry that move's REAL animation payload, not a patched
-    // template from a different swing. Companion captures are skipped -- by
-    // the time they reach here their identity fields were mutated, while the
-    // hidden fields still belong to the order's original move.
-    if (from_player && mi >= 0 && !g_moves[mi].has_blob) {
-        std::memcpy(g_moves[mi].blob, bytes, kDelayedActionSize);
-        g_moves[mi].has_blob = true;
-    }
-    if (mi >= 0) return;
+    if (known_move) return;
 
     char cap_tree[256] = {};
     ue::GetObjectPathName(tree, cap_tree, sizeof(cap_tree));
@@ -563,12 +470,6 @@ extern "C" void on_prepare_attack(void* self, const void* delayed_action) {
     if (from_player) {
         if (AddMove(cap_tree, cap_index, cap_depth, true)) {
             g_move_dirty = true; // flushed on the fight tick, not inside this hook
-        }
-        const int ni = FindMove(cap_tree, cap_index, cap_depth);
-        if (ni >= 0 && !g_moves[ni].has_blob) {
-            g_moves[ni].tree_obj = tree;
-            std::memcpy(g_moves[ni].blob, bytes, kDelayedActionSize);
-            g_moves[ni].has_blob = true;
         }
         static unsigned long long count = 0;
         if (++count <= 8) {
@@ -654,17 +555,16 @@ void* g_inject_target = nullptr;
 int __fastcall GeNextAttackIDHook(const void* self, const void* character,
                                   const void* combo, unsigned int transition,
                                   void* trace) {
-    int result = 0;
-    const char* src = "orig";
     if (g_forced_attack_id >= 0 && character == g_forced_character) {
-        result = g_forced_attack_id;
+        const int forced = g_forced_attack_id;
         g_forced_attack_id = -1;
         g_forced_character = nullptr;
-        src = "forced";
-    } else if (character == g_companion_actor && g_move_count > 0) {
-        // The companion's own selector calls (game-driven or otherwise): pick a
-        // random repertoire move that lives on THIS combo tree, so director or
-        // naturally-chosen swings still come out varied.
+        return forced;
+    }
+    // The companion's own selector calls (game-driven or otherwise): pick a
+    // random repertoire move that lives on THIS combo tree, so mirrored or
+    // naturally-chosen swings still come out varied.
+    if (character == g_companion_actor && g_move_count > 0) {
         int matches[kMaxMoves];
         int n = 0;
         for (int i = 0; i < g_move_count && n < kMaxMoves; ++i) {
@@ -675,23 +575,9 @@ int __fastcall GeNextAttackIDHook(const void* self, const void* character,
             }
             if (g_moves[i].tree_obj == combo) matches[n++] = i;
         }
-        if (n > 0) {
-            result = g_moves[matches[NextRand() % n]].index;
-            src = "companion";
-        } else {
-            result = g_original_next_attack_id(self, character, combo, transition, trace);
-        }
-    } else {
-        result = g_original_next_attack_id(self, character, combo, transition, trace);
+        if (n > 0) return g_moves[matches[NextRand() % n]].index;
     }
-    // "只会出最后一招" diagnosis: is the companion's selector even matching
-    // our branches, and what id comes out?
-    static unsigned long long sel = 0;
-    if (++sel <= 20) {
-        SC_LOG("sel #%llu char=%p (comp=%p) src=%s id=0x%X",
-               sel, character, static_cast<void*>(g_companion_actor), src, result);
-    }
-    return result;
+    return g_original_next_attack_id(self, character, combo, transition, trace);
 }
 
 void __fastcall SetNextAttackTargetHook(void* attack_component, void* target) {
@@ -735,6 +621,12 @@ using PrepareNextAIAttackFn = unsigned char(__fastcall*)(void* attack_handler);
 LaunchAIAttackFn g_launch_ai_attack = nullptr;
 GetAttackHandlerFn g_get_attack_handler = nullptr;
 PrepareNextAIAttackFn g_prepare_next_ai_attack = nullptr;
+// Scratch copy of a mirrored order payload: every recognised actor pointer
+// inside gets swapped enemy<->companion before replay so hit resolution can
+// never write through a dead enemy's slot.
+constexpr std::size_t kOrderPayloadCopy = 512;
+std::uint8_t g_order_scratch[kOrderPayloadCopy] = {};
+bool g_order_mirroring = false;
 
 ue::UObject* LocalPlayer() {
     // The companion drive loop pushes the pawn every tick via SetPlayerActor,
@@ -775,62 +667,47 @@ unsigned char __fastcall PlayOrderHook(void* self, unsigned int order_type,
         } else if (IsReactionOrder(type)) {
             g_counter_until_ms = GetTickCount() + 900;
         }
-        // Permanent hit telemetry: do ANY victim orders ever reach it?
-        // (attack=0, combo-end=6 and fidget=37 filtered -- they flood.)
-        static unsigned long long hit_orders = 0;
-        if (type != 0 && type != 6 && type != 37 && ++hit_orders <= 200) {
-            SC_LOG("order: companion VICTIM type=%u", type);
-        }
-        // Enemy swings now AIM at the companion (pinned attack-component
-        // slot) but resolve "Avoided" -- the order-level hit test still
-        // fails, same as SifuCoop's replica puppets that never take local
-        // hits. Their fix is ours: fake the presentation. ApplyDamage runs
-        // the real damage pipeline (may produce a genuine Hitted order and
-        // hit-stop); CLast Hitted is the replica reaction presenter. Health
-        // refills each tick anyway, so the damage itself is cosmetic.
-        if (type == 5 /* Avoided */) {
-            static DWORD last_fake_hit = 0;
-            const DWORD now = GetTickCount();
-            if (now - last_fake_hit > 250) {
-                last_fake_hit = now;
-                auto* victim = static_cast<ue::UObject*>(self);
-                const Fighter f = ResolveFighter(victim);
-                if (f.health) ApplyDamage(f, 5.f);
-                // SifuCoop research ranked this "best candidate" for a REAL
-                // local impact: three scalars, no structs, no pointers --
-                // the victim's own pipeline picks the reaction. Signature
-                // (float, bool, float); params swept live.
-                struct ImpactParams { float a; bool b; float c; } ip = {15.f, false, 0.f};
-                const bool impacted = ue::CallFunction(victim, L"BPF_LaunchImpact", &ip);
-                struct HitParams { bool ClientReplicaFastDeath; } hp = {false};
-                const bool presented = ue::CallFunction(victim, L"CLast Hitted", &hp);
-                static unsigned long long fakes = 0;
-                if (++fakes <= 10) {
-                    SC_LOG("fight: avoided-swing on companion -> impact=%d presented=%d",
-                           impacted ? 1 : 0, presented ? 1 : 0);
-                }
-            }
-        }
     } else if (type == 0 && g_companion_actor && self == g_cached_enemy) {
         // The companion's duel partner throwing an attack also arms the
         // counter -- even when the hit itself produces no reaction order
         // (invincibility suppresses damage, possibly reactions too).
         g_counter_until_ms = GetTickCount() + 900;
     }
-    // Victim retarget DELETED: the probe proved the enemy's attack order
-    // carries NO victim reference in the first 512 bytes (no player pointer,
-    // no player index) -- hit resolution reads the victim elsewhere, so the
-    // rewrite could never work, and feeding a byte-copied payload back into
-    // the live order pipeline reintroduced the NotifyAttackHit crash
-    // (delegate fields bound to data we duplicated). Pinning the attack
-    // component slot stays; orders still resolve "Avoided" and get the
-    // faked-impact presentation below.
-    // Order mirror DELETED (third and final time): every incarnation was a
-    // clone by construction -- the enemy's timing AND the order's baked
-    // attack data, so the companion visibly copied the enemy's swing and
-    // the enemy-alliance damage dealt 0. The first version also crashed in
-    // NotifyAttackHit through a dead actor pointer. The companion now
-    // swings via director orders and the injected path only.
+    // Order mirror, take two: replaying the enemy's live payload verbatim
+    // crashed in OrderAttack::NotifyAttackHit -- the struct carries actor
+    // pointers (instigator, target, components) that can die mid-swing, and
+    // the hit resolution then writes through a stale pointer. The payload
+    // is now COPIED and every recognised actor/component pointer is swapped
+    // to its counterpart: enemy->companion (immortal, never expires) and
+    // whatever the enemy was aiming at -> the enemy itself, so the mirrored
+    // swing also lands on the right victim.
+    if (!g_order_mirroring && type == 0 && net_order_struct &&
+        self != g_companion_actor && self != LocalPlayer() && g_companion_actor &&
+        g_cached_enemy && OrderReplayWindow() &&
+        ue::RangeReadable(net_order_struct, kOrderPayloadCopy)) {
+        std::memcpy(g_order_scratch, net_order_struct, kOrderPayloadCopy);
+        const Fighter enemy_f = ResolveFighter(static_cast<ue::UObject*>(self));
+        const Fighter comp_f = ResolveFighter(g_companion_actor);
+        ue::UObject* player = LocalPlayer();
+        for (std::size_t off = 0; off + sizeof(void*) <= kOrderPayloadCopy;
+             off += sizeof(void*)) {
+            auto** slot = reinterpret_cast<ue::UObject**>(g_order_scratch + off);
+            if (*slot == self) *slot = g_companion_actor;
+            else if (*slot == g_companion_actor) *slot = static_cast<ue::UObject*>(self);
+            else if (enemy_f.attack && *slot == enemy_f.attack) *slot = comp_f.attack;
+            else if (comp_f.attack && *slot == comp_f.attack) *slot = enemy_f.attack;
+            else if (player && *slot == player) *slot = static_cast<ue::UObject*>(self);
+        }
+        g_order_mirroring = true;
+        const unsigned char ok = g_original_play_order(
+            g_companion_actor, order_type, g_order_scratch, play_order_infos);
+        g_order_mirroring = false;
+        static unsigned long long mirrored = 0;
+        if (++mirrored <= 15) {
+            SC_LOG("fight: mirrored enemy attack order -> companion (result=%u)", ok);
+        }
+        if (ok) g_last_swing_ms = GetTickCount();
+    }
     return g_original_play_order(self, order_type, net_order_struct,
                                  play_order_infos);
 }
@@ -851,14 +728,6 @@ void InitFight(std::uintptr_t base) {
     if (offsets::UTargetableActorHelper_GetTargetableActorComponent != 0) {
         g_get_targetable = reinterpret_cast<GetTargetableFn>(
             base + offsets::UTargetableActorHelper_GetTargetableActorComponent);
-    }
-    if (offsets::USCActorManager_RegisterTargetableActor != 0) {
-        g_register_targetable = reinterpret_cast<RegisterTargetableFn>(
-            base + offsets::USCActorManager_RegisterTargetableActor);
-    }
-    if (offsets::UAttackComponent_SetTarget != 0) {
-        g_set_attack_target = reinterpret_cast<SetAttackTargetFn>(
-            base + offsets::UAttackComponent_SetTarget);
     }
     if (offsets::UAIFightingComponent_StaticClass != 0) {
         g_ai_fighting_class = reinterpret_cast<StaticClassFn>(
@@ -1013,55 +882,16 @@ bool FightReady() {
 void SetCompanionActor(ue::UObject* actor) {
     g_companion_actor = actor;
     g_companion_attack = actor ? ResolveFighter(actor).attack : nullptr;
-    // Variety at the root: give the companion's attack component the PLAYER's
-    // combo tree. Orders then build native delayed actions out of the
-    // player's own move set -- the full repertoire, correct damage faction,
-    // no blobs required. Without this the order pipeline kept serving
-    // archetype tables and we had to overwrite each action with a captured
-    // blob, which could only replay moves the player threw THIS session
-    // ("只会出一招" whenever the blob set was one move deep).
-    ue::UObject* player = g_player_actor ? g_player_actor : LocalPlayer();
-    if (g_companion_attack && player) {
-        const Fighter pf = ResolveFighter(player);
-        const Fighter cf = ResolveFighter(actor);
-        ue::UObject* player_combo = pf.attack ? GetDefaultCombo(pf) : nullptr;
-        if (player_combo && cf.attack) {
-            ue::UObject* cur = GetDefaultCombo(cf);
-            if (cur != player_combo && SetDefaultCombo(cf, player_combo)) {
-                char old_path[256] = {}, new_path[256] = {};
-                if (cur) ue::GetObjectPathName(cur, old_path, sizeof(old_path));
-                ue::GetObjectPathName(player_combo, new_path, sizeof(new_path));
-                SC_LOG("fight: companion combo tree %s -> %s",
-                       old_path[0] ? old_path : "(null)", new_path);
-            } else if (cur == player_combo) {
-                SC_LOG("fight: companion combo tree already matches player");
-            }
-        }
-    }
-}
-
-// SifuCoop's puppet trick: fetch the clone's TargetableActorComponent and
-// register it with the actor manager so enemy AI/hit sweeps can select it.
-void RegisterCompanionTargetable(ue::UObject* actor) {
-    if (!actor || !g_get_targetable || !g_register_targetable) return;
-    ue::UObject* targetable = g_get_targetable(actor);
-    if (targetable) {
-        g_register_targetable(targetable);
-        SC_LOG("companion: targetable component registered for enemy AI");
-    } else {
-        SC_LOG("companion: targetable component MISSING -- enemies cannot aim it");
-    }
 }
 
 // Pushed by the companion drive loop so the PlayOrder hot path never has to
 // query the world for the local pawn.
 void SetPlayerActor(ue::UObject* actor) { g_player_actor = actor; }
 
-// The injected path launches once ANY safe template exists: player (2) or
-// the companion's own component (3) -- both fresh, live structs. Enemy
-// captures are dead-on-arrival and no longer touch the template, and the
-// order mirror is gone entirely.
-bool InjectReady() { return g_have_template && g_template_source >= 2; }
+// The injected path only launches with a player-captured template; earlier
+// captures (order-built blobs) are dead-on-arrival -- the order mirror and
+// the AI director carry combat until the player swings once.
+bool InjectReady() { return g_have_template && g_template_source == 2; }
 
 // Cheap per-tick hook from the companion drive loop: flush a captured player
 // move to disk on our own cadence instead of inside the attack hook.
@@ -1325,52 +1155,20 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
 }
 
 // Give the companion its own duel: flip the victim's attention to the
-// companion so it stops sharing the player's fight. The enemy's brain
-// re-evaluates on its own cadence, so this re-asserts the moment the aim
-// pointer drifts back to the player (400ms force floor, aim check is free).
-// Pin the enemy's ATTACK component target on the companion: hit resolution
-// reads this victim slot (component+0x6B4), not the AI's aggro pointer --
-// this is why ForceEnemy alone never produced a single Hitted order.
-void PinAttackTarget(ue::UObject* enemy, ue::UObject* actor) {
-    static DWORD s_pin_ms = 0;
-    const DWORD now = GetTickCount();
-    if (static_cast<LONG>(now - s_pin_ms) < 1000) return;
-    Fighter ef = ResolveFighter(enemy);
-    if (!ef.attack) return;
-    const std::int32_t want = InternalIndexOf(actor);
-    const std::int32_t cur = AttackTargetIndexOf(ef.attack);
-    if (cur == want) {
-        s_pin_ms = now;
-        return;
-    }
-    if (g_set_attack_target) g_set_attack_target(ef.attack, actor);
-    struct Params {
-        ue::UObject* current_attacked;
-    } params = {};
-    params.current_attacked = actor;
-    ue::CallFunction(ef.attack, L"BPF_UpdateLockMoveTarget", &params);
-    s_pin_ms = now;
-    static int pin_logs = 0;
-    if (++pin_logs <= 10) {
-        SC_LOG("fight: enemy attack target pinned idx=%d -> %d (comp)",
-               cur, want);
-    }
-}
-
+// companion so it stops sharing the player's fight. The enemy's brain may
+// re-evaluate, so this is re-asserted at a slow cadence while it stays our
+// target. Safe to call every tick -- gated to 2.5s per enemy.
 void EngageTargetFor(ue::UObject* actor, ue::UObject* enemy) {
     if (!actor || !enemy || !g_ai_fighting_class) return;
-    static DWORD s_last_force_ms = 0;
+    static ue::UObject* s_last = nullptr;
+    static DWORD s_last_ms = 0;
     const DWORD now = GetTickCount();
+    if (enemy == s_last && static_cast<LONG>(now - s_last_ms) < 2500) return;
     ue::UObject* ai = GetAIFightingComponent(enemy);
     if (!ai) return;
-    if (ReadAIEnemy(ai) == actor) {
-        PinAttackTarget(enemy, actor); // aimed -- keep the victim slot too
-        return;
-    }
-    // The enemy's brain re-flips its Enemy to the player within ~1s of a
-    // force; re-assert on sight, with a 400ms spam floor.
-    if (static_cast<LONG>(now - s_last_force_ms) < 400) return;
-    s_last_force_ms = now;
+    s_last = enemy;
+    s_last_ms = now; // failure also rate-limits -- don't spam ProcessEvents
+    if (ReadAIEnemy(ai) == actor) return;
     struct Empty {} none = {};
     ue::CallFunction(ai, L"ActivateEnemyDetectionTimer", &none);
     struct Params {
@@ -1380,55 +1178,34 @@ void EngageTargetFor(ue::UObject* actor, ue::UObject* enemy) {
     params.Actor = actor;
     params.eBehavior = kBehaviorAlerted;
     if (ue::CallFunction(ai, L"BPF_ForceEnemy", &params)) {
-        PinAttackTarget(enemy, actor);
-        static unsigned long long verified = 0;
-        if (++verified <= 12) {
-            ue::UObject* aimed = ReadAIEnemy(ai);
-            SC_LOG("fight: hostile %p forced -> enemy-now=%p (comp=%p player=%p)",
-                   static_cast<void*>(enemy), static_cast<void*>(aimed),
-                   static_cast<void*>(actor), static_cast<void*>(g_player_actor));
-        }
+        SC_LOG("fight: hostile %p turned onto companion", static_cast<void*>(enemy));
     }
 }
 
 bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
-    // Sources 2 (player) and 3 (the companion's own component) both hold
-    // fresh, live delayed-action structs that replay cleanly. Enemy
-    // captures never write the template anymore -- their blobs were bound
-    // to dead order objects and rejected 10/10. Bail before the per-swing
-    // tree lookup so rejection loops stay cheap.
-    if (!actor || !g_have_template || g_template_source < 2 ||
+    // Only a player-captured template replays -- order-built blobs are bound
+    // to dead order objects and every attempt was rejected in testing. Bail
+    // before the per-swing tree lookup so rejection loops stay cheap.
+    if (!actor || !g_have_template || g_template_source != 2 ||
         g_move_count <= 0 || !g_prepare_attack_trampoline) return false;
 
     Fighter fighter = ResolveFighter(actor);
     if (!fighter.attack) return false;
 
-    // Pick a move from the repertoire. Entries WITH a captured blob come
-    // first: the blob carries that move's real animation payload, so replays
-    // are faithful. Index-patched entries (no blob yet -- e.g. restored from
-    // the save file but never thrown this session) replayed the template's
-    // own montage every time -- that is the "只会出最后一招" bug.
-    const int pick_i = [&]() -> int {
-        int with_blob[kMaxMoves];
-        int nb = 0;
+    // Pick a move from the repertoire. Player-taught entries only once any
+    // exist -- borrowed enemy-tree attacks hit the enemy alliance filter and
+    // deal 0 damage (user-confirmed), so they are cold-start fallback only.
+    // ~30% of swings leave the forced id unset so the game's own combo
+    // selector roams the tree on its own.
+    MoveEntry& pick = [&]() -> MoveEntry& {
         int taught[kMaxMoves];
         int nt = 0;
-        int any[kMaxMoves];
-        int na = 0;
         for (int i = 0; i < g_move_count; ++i) {
-            if (g_move_fails[i] >= 2) continue;
-            any[na++] = i;
-            if (!g_move_from_player[i]) continue;
-            taught[nt++] = i;
-            if (g_moves[i].has_blob) with_blob[nb++] = i;
+            if (g_move_from_player[i]) taught[nt++] = i;
         }
-        if (nb > 0) return with_blob[NextRand() % nb];
-        if (nt > 0) return taught[NextRand() % nt];
-        if (na > 0) return any[NextRand() % na];
-        return -1;
+        if (nt > 0) return g_moves[taught[NextRand() % nt]];
+        return g_moves[NextRand() % g_move_count];
     }();
-    if (pick_i < 0) return false;
-    MoveEntry& pick = g_moves[pick_i];
     const bool force_move = (NextRand() % 10) >= 3;
 
     // The tree the move was captured on owns the attack index; resolved once
@@ -1444,16 +1221,10 @@ bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
     if (!tree) return false;
 
     alignas(16) std::uint8_t rebuilt[kDelayedActionSize];
-    if (pick.has_blob) {
-        // The move's own captured action -- anim payload already correct.
-        std::memcpy(rebuilt, pick.blob, kDelayedActionSize);
-    } else {
-        // Fallback: template + identity patch (plays the template's anim).
-        std::memcpy(rebuilt, g_attack_template, kDelayedActionSize);
-        *reinterpret_cast<ue::UObject**>(rebuilt + kOffsetTree) = tree;
-        *reinterpret_cast<std::int32_t*>(rebuilt + kOffsetIndex) = pick.index;
-        *reinterpret_cast<std::int32_t*>(rebuilt + kOffsetDepth) = pick.depth;
-    }
+    std::memcpy(rebuilt, g_attack_template, kDelayedActionSize);
+    *reinterpret_cast<ue::UObject**>(rebuilt + kOffsetTree) = tree;
+    *reinterpret_cast<std::int32_t*>(rebuilt + kOffsetIndex) = pick.index;
+    *reinterpret_cast<std::int32_t*>(rebuilt + kOffsetDepth) = pick.depth;
 
     g_forced_character = actor;
     g_forced_attack_id = force_move ? pick.index : -1;
@@ -1463,12 +1234,6 @@ bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
     // The actual LaunchAttack fires a few ms after prepare succeeds; mark
     // the window so the launch watcher can attribute it.
     g_inject_until_ms = GetTickCount() + 800;
-
-    static unsigned long long inject_logs = 0;
-    if (++inject_logs <= 15) {
-        SC_LOG("fight: inject pick index=0x%X depth=%d forced=%d",
-               pick.index, pick.depth, force_move ? 1 : 0);
-    }
 
     auto prepare = reinterpret_cast<PrepareAttackFn>(g_prepare_attack_trampoline);
     unsigned char ok = prepare(fighter.attack, rebuilt);
@@ -1499,20 +1264,14 @@ bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
     g_inject_target = nullptr;
 
     if (!ok) {
-        // Deep combo links cannot launch cold -- strike the move so the pick
-        // converges on entries that actually fire. Two strikes and it is
-        // parked for the session (the counter is in-memory only).
-        const int fails = ++g_move_fails[pick_i];
         static unsigned long long rejected = 0;
-        if (++rejected <= 40) {
-            SC_LOG("fight: prepare REJECTED #%llu (comp=%p index=0x%X depth=%d "
-                   "fails=%d%s)", rejected, static_cast<void*>(fighter.attack),
-                   pick.index, pick.depth, fails,
-                   fails >= 2 ? " RETIRED" : "");
+        if (++rejected <= 10) {
+            SC_LOG("fight: prepare REJECTED #%llu (comp=%p index=0x%X depth=%d)",
+                   rejected, static_cast<void*>(fighter.attack), pick.index,
+                   pick.depth);
         }
         return false;
     }
-    g_move_fails[pick_i] = 0; // launched -- clear any earlier strike
     if (used_synth) {
         SC_LOG("fight: synthesized delayed action LAUNCHED (index=0x%X) -- "
                "presets viable without a captured template", pick.index);
