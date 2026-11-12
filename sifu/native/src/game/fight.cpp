@@ -219,6 +219,13 @@ constexpr std::size_t kDelayedActionSize = 192;
 std::uint8_t g_attack_template[kDelayedActionSize] = {};
 bool g_have_template = false; // set only by an in-session capture
 
+// Scratch copy of an enemy's attack-order payload: when its attack-component
+// victim slot is pinned on the companion, the order's baked victim is still
+// the player, so the hit test whiffs. The original call gets a copy with
+// every player-pointer slot repointed at the companion.
+constexpr std::size_t kOrderPayloadCopy = 512;
+std::uint8_t g_order_scratch[kOrderPayloadCopy] = {};
+
 // Move repertoire: every distinct attack the player throws joins the list
 // (and is persisted); borrowed attacks add session-only variety. Each swing
 // picks one at random, and some swings skip forcing entirely so the combo
@@ -238,6 +245,12 @@ struct MoveEntry {
 constexpr int kMaxMoves = 12;
 MoveEntry g_moves[kMaxMoves] = {};
 bool g_move_from_player[kMaxMoves] = {}; // player-taught moves get persisted
+// Deep combo links cannot launch standalone -- a depth-N action blob expects
+// the chain before it and PrepareToLaunchAttack rejects it cold. Count each
+// move's failures and retire it for the session at two strikes so the pick
+// converges on moves that actually fire ("只会出第一招": only depth-0 blobs
+// ever launched). Session-only, never persisted.
+int g_move_fails[kMaxMoves] = {};
 int g_move_count = 0;
 
 int FindMove(const char* tree, std::int32_t index, std::int32_t depth) {
@@ -425,6 +438,7 @@ void MutateCompanionAction(void* delayed_action) {
             MultiByteToWideChar(CP_UTF8, 0, g_moves[i].tree, -1, wide, 256);
             g_moves[i].tree_obj = ue::FindObjectByPath(wide);
         }
+        if (g_move_fails[i] >= 2) continue;
         if (g_move_from_player[i] && g_moves[i].tree_obj) {
             player_moves[np++] = i;
             if (g_moves[i].has_blob) with_blob[nb++] = i;
@@ -785,6 +799,36 @@ unsigned char __fastcall PlayOrderHook(void* self, unsigned int order_type,
         // counter -- even when the hit itself produces no reaction order
         // (invincibility suppresses damage, possibly reactions too).
         g_counter_until_ms = GetTickCount() + 900;
+    }
+    // Victim retarget, on the ENEMY's own order: the attack-component slot
+    // is pinned on the companion but the order payload still bakes the
+    // player as victim, so the hit test resolves vs the player and whiffs
+    // ("怪打不中"). Feed the original call a copy with every player-pointer
+    // slot repointed at the companion. This is the enemy's own live order
+    // -- every other pointer stays bound to the swinging enemy, which
+    // outlives its own attack, so no dead-pointer risk (unlike the deleted
+    // cross-actor mirror that replayed the payload on the companion).
+    if (type == 0 && self != g_companion_actor && g_companion_actor &&
+        net_order_struct && ue::RangeReadable(net_order_struct, kOrderPayloadCopy)) {
+        ue::UObject* player = LocalPlayer();
+        const Fighter ef = ResolveFighter(static_cast<ue::UObject*>(self));
+        if (player && ef.attack &&
+            AttackTargetIndexOf(ef.attack) == InternalIndexOf(g_companion_actor)) {
+            std::memcpy(g_order_scratch, net_order_struct, kOrderPayloadCopy);
+            int swapped = 0;
+            for (std::size_t off = 0; off + sizeof(void*) <= kOrderPayloadCopy;
+                 off += sizeof(void*)) {
+                auto** slot = reinterpret_cast<ue::UObject**>(g_order_scratch + off);
+                if (*slot == player) { *slot = g_companion_actor; ++swapped; }
+            }
+            static unsigned long long retargeted = 0;
+            if (++retargeted <= 15) {
+                SC_LOG("fight: enemy attack order victim player->companion "
+                       "(%d slots)", swapped);
+            }
+            return g_original_play_order(self, order_type, g_order_scratch,
+                                         play_order_infos);
+        }
     }
     // Order mirror DELETED (third and final time): every incarnation was a
     // clone by construction -- the enemy's timing AND the order's baked
@@ -1344,20 +1388,27 @@ bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
     // are faithful. Index-patched entries (no blob yet -- e.g. restored from
     // the save file but never thrown this session) replayed the template's
     // own montage every time -- that is the "只会出最后一招" bug.
-    MoveEntry& pick = [&]() -> MoveEntry& {
+    const int pick_i = [&]() -> int {
         int with_blob[kMaxMoves];
         int nb = 0;
         int taught[kMaxMoves];
         int nt = 0;
+        int any[kMaxMoves];
+        int na = 0;
         for (int i = 0; i < g_move_count; ++i) {
+            if (g_move_fails[i] >= 2) continue;
+            any[na++] = i;
             if (!g_move_from_player[i]) continue;
             taught[nt++] = i;
             if (g_moves[i].has_blob) with_blob[nb++] = i;
         }
-        if (nb > 0) return g_moves[with_blob[NextRand() % nb]];
-        if (nt > 0) return g_moves[taught[NextRand() % nt]];
-        return g_moves[NextRand() % g_move_count];
+        if (nb > 0) return with_blob[NextRand() % nb];
+        if (nt > 0) return taught[NextRand() % nt];
+        if (na > 0) return any[NextRand() % na];
+        return -1;
     }();
+    if (pick_i < 0) return false;
+    MoveEntry& pick = g_moves[pick_i];
     const bool force_move = (NextRand() % 10) >= 3;
 
     // The tree the move was captured on owns the attack index; resolved once
@@ -1428,14 +1479,20 @@ bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
     g_inject_target = nullptr;
 
     if (!ok) {
+        // Deep combo links cannot launch cold -- strike the move so the pick
+        // converges on entries that actually fire. Two strikes and it is
+        // parked for the session (the counter is in-memory only).
+        const int fails = ++g_move_fails[pick_i];
         static unsigned long long rejected = 0;
-        if (++rejected <= 10) {
-            SC_LOG("fight: prepare REJECTED #%llu (comp=%p index=0x%X depth=%d)",
-                   rejected, static_cast<void*>(fighter.attack), pick.index,
-                   pick.depth);
+        if (++rejected <= 40) {
+            SC_LOG("fight: prepare REJECTED #%llu (comp=%p index=0x%X depth=%d "
+                   "fails=%d%s)", rejected, static_cast<void*>(fighter.attack),
+                   pick.index, pick.depth, fails,
+                   fails >= 2 ? " RETIRED" : "");
         }
         return false;
     }
+    g_move_fails[pick_i] = 0; // launched -- clear any earlier strike
     if (used_synth) {
         SC_LOG("fight: synthesized delayed action LAUNCHED (index=0x%X) -- "
                "presets viable without a captured template", pick.index);
