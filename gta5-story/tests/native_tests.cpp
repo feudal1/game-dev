@@ -344,6 +344,18 @@ int main(int argc,char** argv) {
     assert(pendingEvents.empty() && fleeCalls==1);
     companionVehicle=0; playerInVehicle=true; entCoords.clear(); entSpeed.clear();
     pendingEvents=json::array(); mode="follow";
+    // Driving catch-up: moving player vehicle + companion left far on foot
+    // warps her into a free seat; stationary/close/aboard/no-seat stay put.
+    warps=0; companionVehicle=0; playerInVehicle=true; freeSeats=7;
+    entCoords[1]=vec(0,0,0); entCoords[9]=vec(0,50,0); entCoords[100]=vec(0,0,0);
+    entSpeed[100]=0.0f;
+    warpIntoMovingVehicle(1,vec(0,50,0)); assert(warps==0); // parked: no warp
+    entSpeed[100]=5.0f;
+    warpIntoMovingVehicle(1,vec(0,5,0)); assert(warps==0); // 5m behind: deliberate exit stays
+    warpIntoMovingVehicle(1,vec(0,50,0)); assert(warps==1 && warpSeat==0); // 50m behind: warped in
+    companionVehicle=200; warpIntoMovingVehicle(1,vec(0,50,0)); assert(warps==1); // already aboard
+    companionVehicle=0; freeSeats=0; warpIntoMovingVehicle(1,vec(0,50,0)); assert(warps==1); // no free seat
+    freeSeats=7; entCoords.clear(); entSpeed.clear(); companionVehicle=0; mode="follow";
     // Removal invalidates in-flight replies and pending commands.
     responseCommands.push_back({{"action","follow"}}); unsigned before=epoch;
     bridgeActive=true; removeCompanion(false); assert(bridgeActive);

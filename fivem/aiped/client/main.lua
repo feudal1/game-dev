@@ -97,6 +97,19 @@ CreateThread(function()
                     mode = 'follow'
                 end
             end
+            -- 开车兜底：玩家车在动且同伴被甩在 >10m 外 → 直接瞬移进空座。
+            -- 距离门槛避免刚执行 exit_vehicle（人在车旁）被立刻拽回去。
+            local pv = GetVehiclePedIsIn(p, false)
+            if pv ~= 0 and not IsPedInAnyVehicle(ped, false)
+                and GetEntitySpeed(pv) > 0.1
+                and #(GetEntityCoords(ped) - GetEntityCoords(pv)) > 10.0 then
+                for s = 0, GetVehicleMaxNumberOfPassengers(pv) - 1 do
+                    if IsVehicleSeatFree(pv, s, true) then
+                        SetPedIntoVehicle(ped, pv, s)
+                        break
+                    end
+                end
+            end
         end
     end
 end)

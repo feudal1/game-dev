@@ -658,6 +658,25 @@ static void proximitySensor(Ped player) {
     }
 }
 
+// Driving catch-up: the player's vehicle is moving and the companion was left
+// on foot far behind -> warp her into a free passenger seat. The >10m gate keeps
+// a deliberate exit_vehicle (she steps out next to the car) from being yanked
+// straight back in on the next tick.
+static void warpIntoMovingVehicle(Ped player, Vector3 q) {
+    if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion)) return;
+    if (PED::IS_PED_IN_ANY_VEHICLE(companion,false)) return;
+    auto pv=PED::GET_VEHICLE_PED_IS_IN(player,false);
+    if (!pv || ENTITY::GET_ENTITY_SPEED(pv)<=0.1f) return;
+    if (distance(q,ENTITY::GET_ENTITY_COORDS(pv,true))<=10.0f) return;
+    for (int seat=0;seat<VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(pv);++seat) {
+        if (VEHICLE::IS_VEHICLE_SEAT_FREE(pv,seat)) {
+            PED::SET_PED_INTO_VEHICLE(companion,pv,seat);
+            log("Companion warped into moving vehicle seat "+std::to_string(seat));
+            return;
+        }
+    }
+}
+
 static void ScriptMain() {
     loadCompanionModel(".\\GameBuddyStory.ini");
     log("Configured companion model: "+companionModel);
@@ -748,6 +767,7 @@ static void ScriptMain() {
             } else if (distance(p,q)>3) AI::TASK_FOLLOW_TO_OFFSET_OF_ENTITY(companion,player,1.5f,-1.5f,0,2,-1,2,true);
         } else if (mode=="goto" && distance(q,destination)<2) mode="follow";
         else if (mode=="drive" && !dodging) driveStep(player,q);
+        warpIntoMovingVehicle(player,q);
         auto state=snapshot(player); int health=ENTITY::GET_ENTITY_HEALTH(player);
         auto pvNow=PED::GET_VEHICLE_PED_IS_IN(player,false);
         bool boardEvent=false, exitEvent=false; std::string boardName, exitName;
