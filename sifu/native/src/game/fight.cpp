@@ -203,6 +203,12 @@ struct MoveEntry {
     std::int32_t index;
     std::int32_t depth;
     ue::UObject* tree_obj = nullptr; // resolved lazily for selector matching
+    // Per-move delayed-action blob, captured THIS session when that exact
+    // move was prepared. Replaying a template from a DIFFERENT move with
+    // only index/depth patched kept the old montage/asset pointers -- the
+    // companion visibly replayed the last captured swing every time.
+    std::uint8_t blob[kDelayedActionSize] = {};
+    bool has_blob = false;
 };
 constexpr int kMaxMoves = 12;
 MoveEntry g_moves[kMaxMoves] = {};
@@ -467,15 +473,24 @@ extern "C" void on_prepare_attack(void* self, const void* delayed_action) {
     // Fast dedup by pointer: the pathname walk below allocates an FString and
     // climbs the outer chain on every swing -- skip it when this exact
     // (tree,index,depth) is already in the repertoire.
-    bool known_move = false;
+    int mi = -1;
     for (int i = 0; i < g_move_count; ++i) {
         if (g_moves[i].tree_obj == tree && g_moves[i].index == cap_index &&
             g_moves[i].depth == cap_depth) {
-            known_move = true;
+            mi = i;
             break;
         }
     }
-    if (known_move) return;
+    // Player captures only: stash the whole delayed action under the move so
+    // replays carry that move's REAL animation payload, not a patched
+    // template from a different swing. Companion captures are skipped -- by
+    // the time they reach here their identity fields were mutated, while the
+    // hidden fields still belong to the order's original move.
+    if (from_player && mi >= 0 && !g_moves[mi].has_blob) {
+        std::memcpy(g_moves[mi].blob, bytes, kDelayedActionSize);
+        g_moves[mi].has_blob = true;
+    }
+    if (mi >= 0) return;
 
     char cap_tree[256] = {};
     ue::GetObjectPathName(tree, cap_tree, sizeof(cap_tree));
@@ -483,6 +498,12 @@ extern "C" void on_prepare_attack(void* self, const void* delayed_action) {
     if (from_player) {
         if (AddMove(cap_tree, cap_index, cap_depth, true)) {
             g_move_dirty = true; // flushed on the fight tick, not inside this hook
+        }
+        const int ni = FindMove(cap_tree, cap_index, cap_depth);
+        if (ni >= 0 && !g_moves[ni].has_blob) {
+            g_moves[ni].tree_obj = tree;
+            std::memcpy(g_moves[ni].blob, bytes, kDelayedActionSize);
+            g_moves[ni].has_blob = true;
         }
         static unsigned long long count = 0;
         if (++count <= 8) {
@@ -688,6 +709,12 @@ unsigned char __fastcall PlayOrderHook(void* self, unsigned int order_type,
             g_counter_until_ms = 0;
         } else if (IsReactionOrder(type)) {
             g_counter_until_ms = GetTickCount() + 900;
+        }
+        // Permanent hit telemetry: do ANY victim orders ever reach it?
+        // (attack=0, combo-end=6 and fidget=37 filtered -- they flood.)
+        static unsigned long long hit_orders = 0;
+        if (type != 0 && type != 6 && type != 37 && ++hit_orders <= 200) {
+            SC_LOG("order: companion VICTIM type=%u", type);
         }
     } else if (type == 0 && g_companion_actor && self == g_cached_enemy) {
         // The companion's duel partner throwing an attack also arms the
@@ -1216,17 +1243,22 @@ bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
     Fighter fighter = ResolveFighter(actor);
     if (!fighter.attack) return false;
 
-    // Pick a move from the repertoire. Player-taught entries only once any
-    // exist -- borrowed enemy-tree attacks hit the enemy alliance filter and
-    // deal 0 damage (user-confirmed), so they are cold-start fallback only.
-    // ~30% of swings leave the forced id unset so the game's own combo
-    // selector roams the tree on its own.
+    // Pick a move from the repertoire. Entries WITH a captured blob come
+    // first: the blob carries that move's real animation payload, so replays
+    // are faithful. Index-patched entries (no blob yet -- e.g. restored from
+    // the save file but never thrown this session) replayed the template's
+    // own montage every time -- that is the "只会出最后一招" bug.
     MoveEntry& pick = [&]() -> MoveEntry& {
+        int with_blob[kMaxMoves];
+        int nb = 0;
         int taught[kMaxMoves];
         int nt = 0;
         for (int i = 0; i < g_move_count; ++i) {
-            if (g_move_from_player[i]) taught[nt++] = i;
+            if (!g_move_from_player[i]) continue;
+            taught[nt++] = i;
+            if (g_moves[i].has_blob) with_blob[nb++] = i;
         }
+        if (nb > 0) return g_moves[with_blob[NextRand() % nb]];
         if (nt > 0) return g_moves[taught[NextRand() % nt]];
         return g_moves[NextRand() % g_move_count];
     }();
@@ -1245,10 +1277,16 @@ bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
     if (!tree) return false;
 
     alignas(16) std::uint8_t rebuilt[kDelayedActionSize];
-    std::memcpy(rebuilt, g_attack_template, kDelayedActionSize);
-    *reinterpret_cast<ue::UObject**>(rebuilt + kOffsetTree) = tree;
-    *reinterpret_cast<std::int32_t*>(rebuilt + kOffsetIndex) = pick.index;
-    *reinterpret_cast<std::int32_t*>(rebuilt + kOffsetDepth) = pick.depth;
+    if (pick.has_blob) {
+        // The move's own captured action -- anim payload already correct.
+        std::memcpy(rebuilt, pick.blob, kDelayedActionSize);
+    } else {
+        // Fallback: template + identity patch (plays the template's anim).
+        std::memcpy(rebuilt, g_attack_template, kDelayedActionSize);
+        *reinterpret_cast<ue::UObject**>(rebuilt + kOffsetTree) = tree;
+        *reinterpret_cast<std::int32_t*>(rebuilt + kOffsetIndex) = pick.index;
+        *reinterpret_cast<std::int32_t*>(rebuilt + kOffsetDepth) = pick.depth;
+    }
 
     g_forced_character = actor;
     g_forced_attack_id = force_move ? pick.index : -1;
