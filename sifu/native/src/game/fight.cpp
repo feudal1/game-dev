@@ -365,28 +365,46 @@ extern "C" void* g_prepare_attack_trampoline = nullptr;
 // whatever) -- rewrite the action's move identity to a random repertoire
 // entry that lives on the action's SAME tree. The order pipeline stays
 // fully native, but the move that comes out is ours, not a clone.
+// Borrowed enemy-tree attacks resolve their damage against the ENEMY
+// alliance, so a companion swing built on an enemy move lands as 0-damage
+// friendly fire -- "学怪物的招打到怪物身上不扣血". Player-taught moves are
+// the only entries proven to hurt enemies, so prefer them wholesale: the
+// whole (tree,index,depth) triple is rewritten, trees do not have to match.
 void MutateCompanionAction(void* delayed_action) {
     if (g_move_count <= 0) return;
     auto* bytes = static_cast<std::uint8_t*>(delayed_action);
     auto* tree = *reinterpret_cast<ue::UObject**>(bytes + kOffsetTree);
+
+    int player_moves[kMaxMoves];
+    int np = 0;
     int matches[kMaxMoves];
     int n = 0;
-    for (int i = 0; i < g_move_count && n < kMaxMoves; ++i) {
+    for (int i = 0; i < g_move_count; ++i) {
         if (!g_moves[i].tree_obj && g_moves[i].tree[0]) {
             wchar_t wide[256] = {};
             MultiByteToWideChar(CP_UTF8, 0, g_moves[i].tree, -1, wide, 256);
             g_moves[i].tree_obj = ue::FindObjectByPath(wide);
         }
-        if (g_moves[i].tree_obj == tree) matches[n++] = i;
+        if (g_move_from_player[i] && g_moves[i].tree_obj) player_moves[np++] = i;
+        else if (n < kMaxMoves && g_moves[i].tree_obj == tree) matches[n++] = i;
     }
-    if (n == 0) return; // no repertoire move on this tree -- leave as-is
-    const MoveEntry& m = g_moves[matches[NextRand() % n]];
+
+    int pick = -1;
+    if (np > 0) pick = player_moves[NextRand() % np];
+    else if (n > 0) pick = matches[NextRand() % n]; // cold start: any swing
+    if (pick < 0) return;
+
+    const MoveEntry& m = g_moves[pick];
+    const bool cross_tree = (m.tree_obj != tree);
+    if (cross_tree) {
+        *reinterpret_cast<ue::UObject**>(bytes + kOffsetTree) = m.tree_obj;
+    }
     *reinterpret_cast<std::int32_t*>(bytes + kOffsetIndex) = m.index;
     *reinterpret_cast<std::int32_t*>(bytes + kOffsetDepth) = m.depth;
     static unsigned long long mutated = 0;
     if (++mutated <= 12) {
-        SC_LOG("fight: companion order move -> repertoire index=0x%X depth=%d",
-               m.index, m.depth);
+        SC_LOG("fight: companion order move -> repertoire index=0x%X depth=%d%s",
+               m.index, m.depth, cross_tree ? " (player tree)" : "");
     }
 }
 
@@ -1174,19 +1192,18 @@ bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
     Fighter fighter = ResolveFighter(actor);
     if (!fighter.attack) return false;
 
-    // Pick a move from the repertoire. Borrowed (enemy-tree) entries get
-    // preferred ~60% so the companion visibly throws attacks the player did
-    // not teach; ~30% of swings leave the forced id unset so the game's own
-    // combo selector roams the tree on its own.
+    // Pick a move from the repertoire. Player-taught entries only once any
+    // exist -- borrowed enemy-tree attacks hit the enemy alliance filter and
+    // deal 0 damage (user-confirmed), so they are cold-start fallback only.
+    // ~30% of swings leave the forced id unset so the game's own combo
+    // selector roams the tree on its own.
     MoveEntry& pick = [&]() -> MoveEntry& {
-        int borrowed[kMaxMoves];
-        int nb = 0;
+        int taught[kMaxMoves];
+        int nt = 0;
         for (int i = 0; i < g_move_count; ++i) {
-            if (!g_move_from_player[i]) borrowed[nb++] = i;
+            if (g_move_from_player[i]) taught[nt++] = i;
         }
-        if (nb > 0 && (NextRand() % 10) >= 4) {
-            return g_moves[borrowed[NextRand() % nb]];
-        }
+        if (nt > 0) return g_moves[taught[NextRand() % nt]];
         return g_moves[NextRand() % g_move_count];
     }();
     const bool force_move = (NextRand() % 10) >= 3;
