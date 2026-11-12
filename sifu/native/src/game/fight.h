@@ -35,6 +35,11 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
 // Rate-limited internally -- safe to call every tick while a target is held.
 void EngageTargetFor(ue::UObject* actor, ue::UObject* enemy);
 
+// Register the companion so the hooks can tell its component apart:
+// game-driven prepares/launches on it are input mirroring, not our replays,
+// and its external swings get retargeted at the current hostile.
+void SetCompanionActor(ue::UObject* actor);
+
 // Replay the captured player attack on `actor`, retargeted at `target`.
 bool CompanionAttack(ue::UObject* actor, ue::UObject* target);
 

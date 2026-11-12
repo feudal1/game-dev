@@ -96,6 +96,16 @@ ue::UObject* ReadAIEnemy(ue::UObject* ai_fighting) {
 DWORD g_next_roster_ms = 0;
 ue::UObject* g_cached_enemy = nullptr;
 
+// Companion identity for mirror diagnostics + redirect: the game may feed
+// the player-class clone its own attack orders (input mirroring). Our
+// injections go through the trampoline and never re-enter the prepare hook,
+// so ANY prepare the hook sees on the companion's component is external.
+ue::UObject* g_companion_actor = nullptr;
+ue::UObject* g_companion_attack = nullptr;
+// Launch calls inside this window count as ours; anything outside came
+// from the game itself.
+DWORD g_inject_until_ms = 0;
+
 // ---------------------------------------------------------------------------
 // Attack template capture (same layout orders.cpp uses: depth 0x40, tree 0x48,
 // index 0x50 over a 192-byte delayed action).
@@ -121,6 +131,7 @@ struct MoveEntry {
     char tree[256];
     std::int32_t index;
     std::int32_t depth;
+    ue::UObject* tree_obj = nullptr; // resolved lazily for selector matching
 };
 constexpr int kMaxMoves = 12;
 MoveEntry g_moves[kMaxMoves] = {};
@@ -165,6 +176,14 @@ int g_template_source = 0;
 // A player capture is marked dirty and flushed to disk on the fight tick
 // cadence -- writing the file inside the attack hook would hitch every punch.
 bool g_move_dirty = false;
+
+// Tiny LCG -- no <random> needed inside a game hook.
+unsigned int NextRand() {
+    static unsigned int s = 0;
+    if (!s) s = GetTickCount() | 1;
+    s = s * 1664525u + 1013904223u;
+    return s;
+}
 
 // %LOCALAPPDATA%\Sifu\Saved\Logs always exists by the time the fight path runs
 // (log::Open made it at attach), so the save rides that folder.
@@ -274,6 +293,17 @@ extern "C" void on_prepare_attack(void* self, const void* delayed_action) {
     if (!delayed_action) return;
     ue::UObject* player_comp = LocalPlayerAttackComponent();
     const bool from_player = (self == player_comp);
+    // Our injections travel the trampoline and bypass this hook, so a
+    // prepare landing on the companion's component is game-driven input
+    // mirroring -- log it, it explains "punches when I punch".
+    if (self == g_companion_attack) {
+        static unsigned long long mirror_calls = 0;
+        if (++mirror_calls <= 10) {
+            SC_LOG("fight: EXTERNAL prepare on companion #%llu (input mirror)",
+                   mirror_calls);
+        }
+    }
+    const bool from_companion = (self == g_companion_attack);
     // Non-player captures supply session-fresh delayed-action bytes and
     // extra repertoire entries for variety. The vtable check matters:
     // PrepareToLaunchAttack is called on several component classes and only
@@ -315,8 +345,10 @@ extern "C" void on_prepare_attack(void* self, const void* delayed_action) {
     } else {
         g_template_source = 1;
         if (AddMove(cap_tree, cap_index, cap_depth, false)) {
-            SC_LOG("fight: borrowed move index=0x%X depth=%d tree=%s",
-                   cap_index, cap_depth, cap_tree);
+            if (!from_companion) {
+                SC_LOG("fight: borrowed move index=0x%X depth=%d tree=%s",
+                       cap_index, cap_depth, cap_tree);
+            }
         } else {
             static bool armed_logged = false;
             if (!armed_logged) {
@@ -366,9 +398,12 @@ void* g_diag_attack_comp = nullptr;
 
 void __fastcall LaunchAttackHook(void* self, const void* order_ref,
                                  unsigned int quadrant, unsigned int flag) {
-    if (self && self == g_diag_attack_comp) {
-        SC_LOG("fight: attack LAUNCHED on companion (quadrant=%u flag=%u)",
-               quadrant & 0xFF, flag & 0xFF);
+    if (self && (self == g_diag_attack_comp || self == g_companion_attack)) {
+        // inside the inject window = our replay; outside = the game driving
+        // the clone on its own (input mirror).
+        const bool ours = static_cast<LONG>(GetTickCount() - g_inject_until_ms) < 0;
+        SC_LOG("fight: attack LAUNCHED on companion %s (quadrant=%u flag=%u)",
+               ours ? "OURS" : "EXTERNAL", quadrant & 0xFF, flag & 0xFF);
     }
     g_original_launch_attack(self, order_ref, quadrant, flag);
 }
@@ -389,12 +424,32 @@ int __fastcall GeNextAttackIDHook(const void* self, const void* character,
         g_forced_character = nullptr;
         return forced;
     }
+    // The companion's own selector calls (game-driven or otherwise): pick a
+    // random repertoire move that lives on THIS combo tree, so mirrored or
+    // naturally-chosen swings still come out varied.
+    if (character == g_companion_actor && g_move_count > 0) {
+        int matches[kMaxMoves];
+        int n = 0;
+        for (int i = 0; i < g_move_count && n < kMaxMoves; ++i) {
+            if (!g_moves[i].tree_obj && g_moves[i].tree[0]) {
+                wchar_t wide[256] = {};
+                MultiByteToWideChar(CP_UTF8, 0, g_moves[i].tree, -1, wide, 256);
+                g_moves[i].tree_obj = ue::FindObjectByPath(wide);
+            }
+            if (g_moves[i].tree_obj == combo) matches[n++] = i;
+        }
+        if (n > 0) return g_moves[matches[NextRand() % n]].index;
+    }
     return g_original_next_attack_id(self, character, combo, transition, trace);
 }
 
 void __fastcall SetNextAttackTargetHook(void* attack_component, void* target) {
     if (attack_component == g_inject_component && g_inject_target) {
         target = g_inject_target;
+    } else if (attack_component == g_companion_attack && g_cached_enemy) {
+        // A mirrored/external swing would aim at whatever the clone's
+        // component fancies -- possibly the player. Redirect at our hostile.
+        target = g_cached_enemy;
     }
     g_original_set_next_attack_target(attack_component, target);
 }
@@ -503,11 +558,19 @@ void ResetFightForWorld() {
     g_cached_enemy = nullptr;
     g_template_source = 0;
     g_load_attempted = false;
+    g_companion_actor = nullptr;
+    g_companion_attack = nullptr;
+    g_inject_until_ms = 0;
 }
 
 bool FightReady() {
     TryLoadSavedMove();
     return g_have_template && g_move_count > 0;
+}
+
+void SetCompanionActor(ue::UObject* actor) {
+    g_companion_actor = actor;
+    g_companion_attack = actor ? ResolveFighter(actor).attack : nullptr;
 }
 
 // Cheap per-tick hook from the companion drive loop: flush a captured player
@@ -686,14 +749,6 @@ void EngageTargetFor(ue::UObject* actor, ue::UObject* enemy) {
     }
 }
 
-// Tiny LCG -- no <random> needed inside a game hook.
-unsigned int NextRand() {
-    static unsigned int s = 0;
-    if (!s) s = GetTickCount() | 1;
-    s = s * 1664525u + 1013904223u;
-    return s;
-}
-
 bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
     if (!actor || !g_have_template || g_move_count <= 0 ||
         !g_prepare_attack_trampoline) return false;
@@ -729,6 +784,9 @@ bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
     g_inject_component = fighter.attack;
     g_inject_target = target;
     g_diag_attack_comp = fighter.attack;
+    // The actual LaunchAttack fires a few ms after prepare succeeds; mark
+    // the window so the launch watcher can attribute it.
+    g_inject_until_ms = GetTickCount() + 800;
 
     auto prepare = reinterpret_cast<PrepareAttackFn>(g_prepare_attack_trampoline);
     const unsigned char ok = prepare(fighter.attack, rebuilt);

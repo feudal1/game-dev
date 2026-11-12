@@ -272,6 +272,7 @@ void TrySpawn(ue::UObject* world, ue::UObject* player) {
     SC_LOG("companion: spawned %p -- %s", static_cast<void*>(pawn), path);
 
     g_companion = pawn;
+    SetCompanionActor(pawn); // fight hooks tag its component for mirror detection
     g_mode = Mode::Fight; // default combat; no hostiles -> falls back to the follow ring
     ConfigureAlly(pawn, player);
     snprintf(g_last_action, sizeof(g_last_action), "spawned");
@@ -496,6 +497,7 @@ void ApplyCommand(const bridge::Command& cmd, ue::UObject* player) {
             SC_LOG("companion: despawned by command");
         }
         g_companion = nullptr;
+        SetCompanionActor(nullptr);
         g_mesh_comp = nullptr;
         g_male_mesh = nullptr;
         g_fighter = {};
