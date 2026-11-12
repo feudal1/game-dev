@@ -423,10 +423,10 @@ void Drive(ue::UObject* player) {
         stop_dist = 160.f;
     } else if (g_mode == Mode::Fight) {
         // Bodyguard rule: chase the hostile nearest to the companion -- but
-        // only inside the current encounter bubble (~20m). Reaching farther
+        // only inside the current encounter bubble (~25m). Reaching farther
         // pulled it into OTHER rooms' fights, which kept the arena flagged
         // as active and locked the exit door on the player.
-        fight_target = PickNearestEnemy(cp, player, g_companion, 2000.f);
+        fight_target = PickNearestEnemy(cp, player, g_companion, 2500.f);
         if (fight_target) {
             // Steer its aggro onto the companion so the pair actually duels
             // instead of both beating on whoever the player is fighting.

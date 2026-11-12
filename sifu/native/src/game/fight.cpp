@@ -324,6 +324,36 @@ ue::UObject* LocalPlayerAttackComponent() {
 
 extern "C" void* g_prepare_attack_trampoline = nullptr;
 
+// Move injection at the order boundary: when the companion's own component
+// prepares an attack -- from ANY order source (mirrored, director-issued,
+// whatever) -- rewrite the action's move identity to a random repertoire
+// entry that lives on the action's SAME tree. The order pipeline stays
+// fully native, but the move that comes out is ours, not a clone.
+void MutateCompanionAction(void* delayed_action) {
+    if (g_move_count <= 0) return;
+    auto* bytes = static_cast<std::uint8_t*>(delayed_action);
+    auto* tree = *reinterpret_cast<ue::UObject**>(bytes + kOffsetTree);
+    int matches[kMaxMoves];
+    int n = 0;
+    for (int i = 0; i < g_move_count && n < kMaxMoves; ++i) {
+        if (!g_moves[i].tree_obj && g_moves[i].tree[0]) {
+            wchar_t wide[256] = {};
+            MultiByteToWideChar(CP_UTF8, 0, g_moves[i].tree, -1, wide, 256);
+            g_moves[i].tree_obj = ue::FindObjectByPath(wide);
+        }
+        if (g_moves[i].tree_obj == tree) matches[n++] = i;
+    }
+    if (n == 0) return; // no repertoire move on this tree -- leave as-is
+    const MoveEntry& m = g_moves[matches[NextRand() % n]];
+    *reinterpret_cast<std::int32_t*>(bytes + kOffsetIndex) = m.index;
+    *reinterpret_cast<std::int32_t*>(bytes + kOffsetDepth) = m.depth;
+    static unsigned long long mutated = 0;
+    if (++mutated <= 12) {
+        SC_LOG("fight: companion order move -> repertoire index=0x%X depth=%d",
+               m.index, m.depth);
+    }
+}
+
 extern "C" void on_prepare_attack(void* self, const void* delayed_action) {
     if (!delayed_action) return;
     ue::UObject* player_comp = LocalPlayerAttackComponent();
@@ -331,14 +361,12 @@ extern "C" void on_prepare_attack(void* self, const void* delayed_action) {
     // Our injections travel the trampoline and bypass this hook, so a
     // prepare landing on the companion's component is game-driven input
     // mirroring -- log it, it explains "punches when I punch".
-    if (self == g_companion_attack) {
-        static unsigned long long mirror_calls = 0;
-        if (++mirror_calls <= 10) {
-            SC_LOG("fight: EXTERNAL prepare on companion #%llu (input mirror)",
-                   mirror_calls);
-        }
-    }
     const bool from_companion = (self == g_companion_attack);
+    if (from_companion && ue::RangeReadable(delayed_action, kDelayedActionSize)) {
+        // Any order reaching the companion gets our move, not whatever was
+        // baked in -- a mirrored enemy order is plumbing, not a script.
+        MutateCompanionAction(const_cast<void*>(delayed_action));
+    }
     // Non-player captures supply session-fresh delayed-action bytes and
     // extra repertoire entries for variety. The vtable check matters:
     // PrepareToLaunchAttack is called on several component classes and only
@@ -523,6 +551,7 @@ using PlayOrderFn = unsigned char(__fastcall*)(void* self, unsigned int order_ty
                                                const void* net_order_struct,
                                                const void* play_order_infos);
 PlayOrderFn g_original_play_order = nullptr;
+bool g_order_mirroring = false;
 
 ue::UObject* LocalPlayer() {
     // The companion drive loop pushes the pawn every tick via SetPlayerActor,
@@ -547,21 +576,21 @@ unsigned char __fastcall PlayOrderHook(void* self, unsigned int order_type,
         SC_LOG("order: #%llu %s type=%u net=%p infos=%p", count, who, type,
                net_order_struct, play_order_infos);
     }
-    // Dump the attack-order wire struct for study -- if it is self-contained
-    // params (not a dead order pointer), we can synthesize orders later and
-    // drop all template games for good.
-    if (type == 0 && net_order_struct) {
-        static int dumped = 0;
-        const char* who = "other";
-        if (self == g_companion_actor) who = "companion";
-        else if (self == LocalPlayer()) who = "PLAYER";
-        if (++dumped <= 8) {
-            const auto* b = static_cast<const unsigned char*>(net_order_struct);
-            char hex[3 * 48 + 1] = {};
-            int n = 0;
-            for (int i = 0; i < 48; ++i)
-                n += snprintf(hex + n, sizeof(hex) - n, "%02X ", b[i]);
-            SC_LOG("order: attack netstruct %s #%d: %s", who, dumped, hex);
+    // Order mirror -- kept as plumbing only. Replaying the enemy's order
+    // verbatim made the companion clone that exact swing; now the prepare
+    // hook rewrites the action's move to a random repertoire pick (same
+    // tree), so the order pipeline stays native while the move is ours.
+    // Gated on the shared jittered window so it reads as its own cadence.
+    if (!g_order_mirroring && type == 0 && net_order_struct &&
+        self != g_companion_actor && self != LocalPlayer() && g_companion_actor &&
+        g_cached_enemy && OrderReplayWindow()) {
+        g_order_mirroring = true;
+        const unsigned char ok = g_original_play_order(
+            g_companion_actor, order_type, net_order_struct, play_order_infos);
+        g_order_mirroring = false;
+        static unsigned long long mirrored = 0;
+        if (++mirrored <= 15) {
+            SC_LOG("fight: mirrored enemy attack order -> companion (result=%u)", ok);
         }
     }
     return g_original_play_order(self, order_type, net_order_struct,
@@ -708,6 +737,7 @@ void ResetFightForWorld() {
     g_companion_actor = nullptr;
     g_companion_attack = nullptr;
     g_player_actor = nullptr;
+    g_order_mirroring = false;
     g_director = nullptr;
     g_registered_count = 0;
     g_registered_reset_ms = 0;
