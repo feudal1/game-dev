@@ -356,6 +356,16 @@ int main(int argc,char** argv) {
     companionVehicle=200; warpIntoMovingVehicle(1,vec(0,50,0)); assert(warps==1); // already aboard
     companionVehicle=0; freeSeats=0; warpIntoMovingVehicle(1,vec(0,50,0)); assert(warps==1); // no free seat
     freeSeats=7; entCoords.clear(); entSpeed.clear(); companionVehicle=0; mode="follow";
+    // drive to=player: destination tracks the live player position and the
+    // companion bails out once she closes within 15m of the player.
+    entCoords[1]=vec(300,0,0); companionVehicle=200; driverPed=9; mode="drive";
+    driveToPlayer=true; driveUntil=GetTickCount64()+300000; driveDest=vec(0,0,0);
+    driveTaskAt=0; leaveCalls=0;
+    driveStep(1,vec(100,0,0));
+    assert(mode=="drive" && driveDest.x==300 && driveDest.y==0); // tracked player pos
+    driveStep(1,vec(295,0,0)); // 5m from player: arrive -> handbrake + exit + follow
+    assert(mode=="follow" && leaveCalls==1 && !driveToPlayer);
+    driveToPlayer=false; companionVehicle=0; driverPed=0; entCoords.clear(); mode="follow"; driveVehicle=0;
     // Removal invalidates in-flight replies and pending commands.
     responseCommands.push_back({{"action","follow"}}); unsigned before=epoch;
     bridgeActive=true; removeCompanion(false); assert(bridgeActive);
