@@ -421,6 +421,9 @@ void Drive(ue::UObject* player) {
         // problem). No hostiles nearby: fall through to the follow ring.
         fight_target = PickNearestEnemy(cp, player, g_companion, 8000.f);
         if (fight_target) {
+            // Steer its aggro onto the companion so the pair actually duels
+            // instead of both beating on whoever the player is fighting.
+            EngageTargetFor(g_companion, fight_target);
             ue::GetActorLocation(fight_target, &target);
             stop_dist = 170.f;
         }

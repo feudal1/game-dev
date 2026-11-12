@@ -59,7 +59,36 @@ StaticClassFn g_fighting_character_class = nullptr;
 // (every FightingCharacter reports 0), so this is the real enemy test.
 using GetTargetableFn = ue::UObject*(__fastcall*)(const ue::UObject*);
 GetTargetableFn g_get_targetable = nullptr;
+StaticClassFn g_ai_fighting_class = nullptr;
 TArrayRaw g_actors;
+
+// ---------------------------------------------------------------------------
+// Enemy aggro (UAIFightingComponent): every AI combatant carries one; the
+// player class does not. It doubles as a better hostility marker than the
+// lock-on component (which only exists while the enemy is engaged) and lets
+// us read/steer who the enemy is currently fighting.
+constexpr std::uint8_t kBehaviorAlerted = 3;
+
+ue::UObject* GetAIFightingComponent(ue::UObject* actor) {
+    if (!actor || !g_ai_fighting_class) return nullptr;
+    struct Params {
+        void* ComponentClass;
+        ue::UObject* ReturnValue;
+    } params = {};
+    params.ComponentClass = g_ai_fighting_class();
+    if (!ue::CallFunction(actor, L"GetComponentByClass", &params)) return nullptr;
+    return params.ReturnValue;
+}
+
+// Who this enemy is currently fighting (nullptr = dormant).
+ue::UObject* ReadAIEnemy(ue::UObject* ai_fighting) {
+    if (!ai_fighting) return nullptr;
+    struct Params {
+        ue::UObject* ReturnValue;
+    } params = {};
+    if (!ue::CallFunction(ai_fighting, L"BPF_GetEnemy", &params)) return nullptr;
+    return params.ReturnValue;
+}
 // GetAllActorsOfClass walks the whole actor set and allocates, and re-filtering
 // the roster costs one K2_GetActorLocation (ProcessEvent) per actor -- doing
 // either every tick stutters. Rescan at most every 400ms; between scans the
@@ -289,7 +318,12 @@ extern "C" void on_prepare_attack(void* self, const void* delayed_action) {
             SC_LOG("fight: borrowed move index=0x%X depth=%d tree=%s",
                    cap_index, cap_depth, cap_tree);
         } else {
-            SC_LOG("fight: session template armed (%d moves known)", g_move_count);
+            static bool armed_logged = false;
+            if (!armed_logged) {
+                armed_logged = true;
+                SC_LOG("fight: session template armed (%d moves known)",
+                       g_move_count);
+            }
         }
     }
 }
@@ -382,10 +416,15 @@ void InitFight(std::uintptr_t base) {
         g_get_targetable = reinterpret_cast<GetTargetableFn>(
             base + offsets::UTargetableActorHelper_GetTargetableActorComponent);
     }
-    SC_LOG("fight: enemy roster %s (targetable marker %s)",
+    if (offsets::UAIFightingComponent_StaticClass != 0) {
+        g_ai_fighting_class = reinterpret_cast<StaticClassFn>(
+            base + offsets::UAIFightingComponent_StaticClass);
+    }
+    SC_LOG("fight: enemy roster %s (targetable %s, ai-fighting %s)",
            g_get_all_actors && g_fighting_character_class ? "available"
                                                           : "UNAVAILABLE on this build",
-           g_get_targetable ? "resolved" : "missing -- class-compare fallback");
+           g_get_targetable ? "resolved" : "missing",
+           g_ai_fighting_class ? "resolved" : "missing");
 
     if (MH_Initialize() != MH_OK) {
         SC_LOG("fight: MH_Initialize failed -- attacks disabled");
@@ -484,11 +523,15 @@ void TickFight() {
     }
 }
 
-// Hostility test: the lock-on TargetableActorComponent is the game's own
-// "this can be fought" mark. Faction is useless offline (every actor reads
-// 0), so when the helper resolves we trust the component; otherwise fall
-// back to class identity -- anything not the player's class is fair game.
+// Hostility test at scan time. UAIFightingComponent is the strongest mark:
+// every AI combatant carries one even while dormant, the player class never
+// does. The lock-on TargetableActorComponent is the fallback (it may only
+// exist on engaged enemies), then class identity. Faction is useless
+// offline -- every actor reads 0.
 bool IsHostileByMarker(ue::UObject* actor, ue::UObject* ex_a) {
+    if (g_ai_fighting_class) {
+        return GetAIFightingComponent(actor) != nullptr;
+    }
     if (g_get_targetable) {
         return g_get_targetable(actor) != nullptr;
     }
@@ -502,12 +545,12 @@ bool IsHostileByMarker(ue::UObject* actor, ue::UObject* ex_a) {
     return true;
 }
 
-// Cheap revalidation: direct function pointers only, no ProcessEvent calls,
-// so it is safe to run on the cached target every tick.
+// Cheap revalidation: hostility was proven at scan time and components do
+// not detach, so this only re-checks identity + vitals -- no ProcessEvent
+// calls, safe to run on the cached target every tick.
 bool IsValidEnemy(ue::UObject* actor, ue::UObject* ex_a, ue::UObject* ex_b) {
     if (!actor || actor == ex_a || actor == ex_b) return false;
     if (!ue::IsValidObject(actor)) return false;
-    if (!IsHostileByMarker(actor, ex_a)) return false;
     Fighter fighter = ResolveFighter(actor);
     if (fighter.health && (IsDead(fighter) || IsDown(fighter))) return false;
     return true;
@@ -537,8 +580,15 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
     g_get_all_actors(world, g_fighting_character_class(), &g_actors);
     if (!g_actors.data || g_actors.num <= 0) return nullptr;
 
-    ue::UObject* best = nullptr;
-    float best_d = max_dist;
+    // Keep the 5 nearest live hostiles; the marker check (a ProcessEvent)
+    // only runs on actors that pass the cheap filters. Cheap filters first:
+    // vitals are plain memory reads, distance needs one location call.
+    struct Candidate {
+        ue::UObject* actor = nullptr;
+        float dist = 0.f;
+    };
+    Candidate top[5] = {};
+    int topn = 0;
     int total = 0, not_hostile = 0, dead = 0, pooled = 0, too_far = 0, rejected = 0;
     const int count = g_actors.num < 128 ? g_actors.num : 128;
     for (int i = 0; i < count; ++i) {
@@ -548,10 +598,6 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
             continue;
         }
         ++total;
-        if (!IsHostileByMarker(actor, ex_a)) {
-            ++not_hostile;
-            continue;
-        }
         Fighter fighter = ResolveFighter(actor);
         if (fighter.health && (IsDead(fighter) || IsDown(fighter))) {
             ++dead;
@@ -570,21 +616,74 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
             ++too_far;
             continue;
         }
-        if (dist < best_d) {
-            best_d = dist;
-            best = actor;
+        if (!IsHostileByMarker(actor, ex_a)) {
+            ++not_hostile;
+            continue;
+        }
+        if (topn < 5 || dist < top[topn - 1].dist) {
+            const int slot = topn < 5 ? topn++ : 4;
+            int at = slot;
+            while (at > 0 && top[at - 1].dist > dist) {
+                top[at] = top[at - 1];
+                --at;
+            }
+            top[at] = {actor, dist};
         }
     }
-    if (!best) {
+    if (topn == 0) {
         static DWORD last_empty_log = 0;
         if (now - last_empty_log > 10000) {
             last_empty_log = now;
             SC_LOG("fight: scan empty -- actors=%d nothostile=%d dead=%d pooled=%d far=%d rejected=%d",
                    total, not_hostile, dead, pooled, too_far, rejected);
         }
+        g_cached_enemy = nullptr;
+        return nullptr;
+    }
+
+    // Own-duel preference: among the nearest few, take the first one not
+    // already fighting the player (dormant counts as free). Falls back to
+    // the closest when every candidate shares the player's target anyway.
+    ue::UObject* best = top[0].actor;
+    for (int i = 0; i < topn; ++i) {
+        ue::UObject* ai = GetAIFightingComponent(top[i].actor);
+        if (!ai) break; // marker-less build: no aggro data to prefer on
+        ue::UObject* foe = ReadAIEnemy(ai);
+        if (foe != ex_a) {
+            best = top[i].actor;
+            break;
+        }
     }
     g_cached_enemy = best;
     return best;
+}
+
+// Give the companion its own duel: flip the victim's attention to the
+// companion so it stops sharing the player's fight. The enemy's brain may
+// re-evaluate, so this is re-asserted at a slow cadence while it stays our
+// target. Safe to call every tick -- gated to 2.5s per enemy.
+void EngageTargetFor(ue::UObject* actor, ue::UObject* enemy) {
+    if (!actor || !enemy || !g_ai_fighting_class) return;
+    static ue::UObject* s_last = nullptr;
+    static DWORD s_last_ms = 0;
+    const DWORD now = GetTickCount();
+    if (enemy == s_last && static_cast<LONG>(now - s_last_ms) < 2500) return;
+    ue::UObject* ai = GetAIFightingComponent(enemy);
+    if (!ai) return;
+    s_last = enemy;
+    s_last_ms = now; // failure also rate-limits -- don't spam ProcessEvents
+    if (ReadAIEnemy(ai) == actor) return;
+    struct Empty {} none = {};
+    ue::CallFunction(ai, L"ActivateEnemyDetectionTimer", &none);
+    struct Params {
+        ue::UObject* Actor;
+        std::uint8_t eBehavior;
+    } params = {};
+    params.Actor = actor;
+    params.eBehavior = kBehaviorAlerted;
+    if (ue::CallFunction(ai, L"BPF_ForceEnemy", &params)) {
+        SC_LOG("fight: hostile %p turned onto companion", static_cast<void*>(enemy));
+    }
 }
 
 // Tiny LCG -- no <random> needed inside a game hook.

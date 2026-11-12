@@ -26,9 +26,14 @@ bool FightReady();
 void TickFight();
 
 // Nearest live hostile FightingCharacter to `from`, excluding `ex_a`/`ex_b`
-// (player + companion) and same-faction allies. nullptr when none.
+// (player + companion). Among the closest candidates prefers one that is
+// not already fighting the player, so the companion gets its own duel.
 ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
                               ue::UObject* ex_b, float max_dist);
+
+// Steer `enemy`'s aggro onto `actor` (BPF_ForceEnemy + perception wake).
+// Rate-limited internally -- safe to call every tick while a target is held.
+void EngageTargetFor(ue::UObject* actor, ue::UObject* enemy);
 
 // Replay the captured player attack on `actor`, retargeted at `target`.
 bool CompanionAttack(ue::UObject* actor, ue::UObject* target);
