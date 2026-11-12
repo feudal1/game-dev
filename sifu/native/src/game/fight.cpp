@@ -803,12 +803,18 @@ unsigned char __fastcall PlayOrderHook(void* self, unsigned int order_type,
                 auto* victim = static_cast<ue::UObject*>(self);
                 const Fighter f = ResolveFighter(victim);
                 if (f.health) ApplyDamage(f, 5.f);
+                // SifuCoop research ranked this "best candidate" for a REAL
+                // local impact: three scalars, no structs, no pointers --
+                // the victim's own pipeline picks the reaction. Signature
+                // (float, bool, float); params swept live.
+                struct ImpactParams { float a; bool b; float c; } ip = {15.f, false, 0.f};
+                const bool impacted = ue::CallFunction(victim, L"BPF_LaunchImpact", &ip);
                 struct HitParams { bool ClientReplicaFastDeath; } hp = {false};
                 const bool presented = ue::CallFunction(victim, L"CLast Hitted", &hp);
                 static unsigned long long fakes = 0;
                 if (++fakes <= 10) {
-                    SC_LOG("fight: avoided-swing on companion -> faked hit presented=%d",
-                           presented ? 1 : 0);
+                    SC_LOG("fight: avoided-swing on companion -> impact=%d presented=%d",
+                           impacted ? 1 : 0, presented ? 1 : 0);
                 }
             }
         }
@@ -845,20 +851,38 @@ unsigned char __fastcall PlayOrderHook(void* self, unsigned int order_type,
             // victim; we patch it with the companion's live weak pair read
             // straight out of the pinned attack-component slot.
             const std::int32_t player_idx = InternalIndexOf(player);
+            const std::int32_t comp_idx = InternalIndexOf(g_companion_actor);
+            const std::int32_t self_idx = InternalIndexOf(
+                static_cast<ue::UObject*>(self));
             const auto* raw = static_cast<const std::uint8_t*>(net_order_struct);
             static unsigned long long probed = 0;
             if (swapped == 0 && player_idx >= 0 && ++probed <= 8) {
-                char hits[192] = {};
+                char hits[256] = {};
                 int hn = 0;
+                ue::FVector pp = {}, ep = {};
+                ue::GetActorLocation(player, &pp);
+                ue::GetActorLocation(static_cast<ue::UObject*>(self), &ep);
                 for (std::size_t off = 0; off + 4 <= kOrderPayloadCopy; off += 4) {
                     std::int32_t v = -1;
                     std::memcpy(&v, raw + off, 4);
-                    if (v == player_idx && hn < 20) {
-                        hn += snprintf(hits + hn, sizeof(hits) - hn, "%zX,", off);
+                    if (v == player_idx && hn < 60)
+                        hn += snprintf(hits + hn, sizeof(hits) - hn, "P@%zX,", off);
+                    else if (v == comp_idx && hn < 60)
+                        hn += snprintf(hits + hn, sizeof(hits) - hn, "C@%zX,", off);
+                    else if (v == self_idx && hn < 60)
+                        hn += snprintf(hits + hn, sizeof(hits) - hn, "E@%zX,", off);
+                    // Baked positions: the order may store the victim's
+                    // world location, not a pointer. Float compare with an
+                    // epsilon for transport quantization.
+                    float fv = 0.f;
+                    std::memcpy(&fv, raw + off, 4);
+                    if (hn < 60 && ((fabsf(fv - pp.X) < 1.f && fv != 0.f) ||
+                                    (fabsf(fv - pp.Z) < 1.f && fv != 0.f))) {
+                        hn += snprintf(hits + hn, sizeof(hits) - hn, "Ppos@%zX,", off);
                     }
                 }
-                SC_LOG("fight: order victim probe -- player idx=%d seen at [%s]",
-                       player_idx, hits);
+                SC_LOG("fight: order victim probe -- p=%d c=%d e=%d at [%s]",
+                       player_idx, comp_idx, self_idx, hits);
             }
             static unsigned long long retargeted = 0;
             if (++retargeted <= 15) {
