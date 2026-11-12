@@ -62,8 +62,9 @@ void WriteState() {
                   "\"follow/stop/goto{x,y,z}/recall/spawn/despawn/attack or fight "
                   "(combat mode: chases the nearest enemy and replays the player's last "
                   "move -- the player must throw one attack first to teach it; mode "
-                  "shows fight, last_action shows need_move until taught)/; "
-                  "companion is invincible and never harms the player\"");
+                  "shows fight, last_action shows need_move until taught)/watch or "
+                  "spectate (bystander mode: shadows the player ~3.5m away and never "
+                  "engages)/; companion is invincible and never harms the player\"");
     if (s.debug[0]) n += snprintf(body + n, sizeof(body) - n, ",\"debug\":%s", debug);
     if (s.last_action[0]) n += snprintf(body + n, sizeof(body) - n, ",\"last_action\":%s", last);
     n += snprintf(body + n, sizeof(body) - n, "}");

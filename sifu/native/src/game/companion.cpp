@@ -35,13 +35,14 @@ void* ObjectClass(ue::UObject* object) {
     return *reinterpret_cast<void**>(reinterpret_cast<std::uintptr_t>(object) + 0x10);
 }
 
-enum class Mode { Follow, Stop, GoTo, Fight };
+enum class Mode { Follow, Stop, GoTo, Fight, Watch };
 const char* ModeName(Mode m) {
     switch (m) {
     case Mode::Follow: return "follow";
     case Mode::Stop: return "stop";
     case Mode::GoTo: return "goto";
     case Mode::Fight: return "fight";
+    case Mode::Watch: return "watch";
     }
     return "follow";
 }
@@ -425,18 +426,20 @@ void Drive(ue::UObject* player) {
         }
     }
     if (!fight_target && g_mode != Mode::GoTo) {
-        // Hold a 1.8m ring on the companion's CURRENT side of the player.
+        // Hold a ring on the companion's CURRENT side of the player.
         // Recomputing the target from player yaw every frame made the body
         // orbit whenever the player spun in place; anchoring to the
         // companion's own bearing keeps it planted until the player walks away.
+        // Watch mode hangs back ~3.5m (bystander); Follow hugs 1.8m.
+        const float ring = (g_mode == Mode::Watch) ? 350.f : 180.f;
         float ox = cp.X - pp.X, oy = cp.Y - pp.Y;
         float od = sqrtf(ox * ox + oy * oy);
         if (od < 1.f) { // dead-centre: default to behind the player
             const float rad = prot.Yaw * 3.14159265f / 180.f;
             ox = -cosf(rad); oy = -sinf(rad); od = 1.f;
         }
-        target.X = pp.X + ox / od * 180.f;
-        target.Y = pp.Y + oy / od * 180.f;
+        target.X = pp.X + ox / od * ring;
+        target.Y = pp.Y + oy / od * ring;
     }
 
     const float dx = target.X - cp.X, dy = target.Y - cp.Y;
@@ -473,6 +476,11 @@ void ApplyCommand(const bridge::Command& cmd, ue::UObject* player) {
         g_mode = Mode::Fight;
         g_next_attack_ms = 0;
         snprintf(g_last_action, sizeof(g_last_action), "attack mode");
+    } else if (_stricmp(cmd.action, "watch") == 0 || _stricmp(cmd.action, "spectate") == 0 ||
+               _stricmp(cmd.action, "bystander") == 0 || _stricmp(cmd.action, "observe") == 0) {
+        // Bystander mode: shadow the player at ~3.5m and never engage.
+        g_mode = Mode::Watch;
+        snprintf(g_last_action, sizeof(g_last_action), "watch mode");
     } else if (_stricmp(cmd.action, "goto") == 0 || _stricmp(cmd.action, "go") == 0) {
         g_goto = {static_cast<float>(cmd.x), static_cast<float>(cmd.y), static_cast<float>(cmd.z)};
         g_mode = Mode::GoTo;
