@@ -89,6 +89,23 @@ ue::UObject* ReadAIEnemy(ue::UObject* ai_fighting) {
     if (!ue::CallFunction(ai_fighting, L"BPF_GetEnemy", &params)) return nullptr;
     return params.ReturnValue;
 }
+
+// ---------------------------------------------------------------------------
+// AI director: registering the companion as a combat target makes the game
+// itself assign enemies to it -- dormant pool fighters get pulled in on
+// their own instead of waiting for the player to engage them.
+using DirectorRegisterFn = void(__fastcall*)(ue::UObject* director,
+                                             ue::UObject* target,
+                                             std::uint8_t behavior,
+                                             const ue::UObject* instigator);
+using DirectorRedistributeFn = void(__fastcall*)(const ue::UObject* target,
+                                                  bool immediate,
+                                                  std::uint8_t reason);
+DirectorRegisterFn g_director_register = nullptr;
+DirectorRedistributeFn g_director_redistribute = nullptr;
+StaticClassFn g_director_class = nullptr;
+DWORD g_next_director_ms = 0;
+TArrayRaw g_director_actors; // separate buffer -- g_actors holds fighters
 // GetAllActorsOfClass walks the whole actor set and allocates, and re-filtering
 // the roster costs one K2_GetActorLocation (ProcessEvent) per actor -- doing
 // either every tick stutters. Rescan at most every 400ms; between scans the
@@ -475,11 +492,24 @@ void InitFight(std::uintptr_t base) {
         g_ai_fighting_class = reinterpret_cast<StaticClassFn>(
             base + offsets::UAIFightingComponent_StaticClass);
     }
-    SC_LOG("fight: enemy roster %s (targetable %s, ai-fighting %s)",
+    if (offsets::AAIDirectorActor_RegisterOrRemoveForTarget != 0) {
+        g_director_register = reinterpret_cast<DirectorRegisterFn>(
+            base + offsets::AAIDirectorActor_RegisterOrRemoveForTarget);
+    }
+    if (offsets::AAIDirectorActor_RequestCombatRoleRedistribution != 0) {
+        g_director_redistribute = reinterpret_cast<DirectorRedistributeFn>(
+            base + offsets::AAIDirectorActor_RequestCombatRoleRedistribution);
+    }
+    if (offsets::AAIDirectorActor_StaticClass != 0) {
+        g_director_class = reinterpret_cast<StaticClassFn>(
+            base + offsets::AAIDirectorActor_StaticClass);
+    }
+    SC_LOG("fight: enemy roster %s (targetable %s, ai-fighting %s, director %s)",
            g_get_all_actors && g_fighting_character_class ? "available"
                                                           : "UNAVAILABLE on this build",
            g_get_targetable ? "resolved" : "missing",
-           g_ai_fighting_class ? "resolved" : "missing");
+           g_ai_fighting_class ? "resolved" : "missing",
+           g_director_register && g_director_class ? "resolved" : "missing");
 
     if (MH_Initialize() != MH_OK) {
         SC_LOG("fight: MH_Initialize failed -- attacks disabled");
@@ -555,6 +585,7 @@ void ResetFightForWorld() {
     }
     g_next_roster_ms = 0;
     g_actors = {};
+    g_next_director_ms = 0;
     g_cached_enemy = nullptr;
     g_template_source = 0;
     g_load_attempted = false;
@@ -583,6 +614,47 @@ void TickFight() {
         if (++saved_logs <= 5) {
             SC_LOG("fight: move saved for next session");
         }
+    }
+}
+
+// Register the companion with the AI director every ~2s (the director may
+// drop the target as roles churn, so re-assert). Once registered, the game
+// itself assigns dormant pool enemies to fight it -- the companion gets
+// opponents without the player engaging first.
+void MaintainDirectorTarget(ue::UObject* actor) {
+    if (!actor || !g_director_register || !g_director_class ||
+        !g_get_all_actors || !g_ai_fighting_class) return;
+    const DWORD now = GetTickCount();
+    if (now < g_next_director_ms) return;
+    g_next_director_ms = now + 2000;
+
+    ue::UObject* world = ue::GetWorld();
+    if (!world) return;
+    g_director_actors.num = 0;
+    g_get_all_actors(world, g_director_class(), &g_director_actors);
+    if (!g_director_actors.data || g_director_actors.num <= 0) return;
+    ue::UObject* director = static_cast<ue::UObject*>(g_director_actors.data[0]);
+    if (!director) return;
+
+    g_actors.num = 0;
+    g_get_all_actors(world, g_fighting_character_class(), &g_actors);
+    if (!g_actors.data || g_actors.num <= 0) return;
+    int registered = 0;
+    const int count = g_actors.num < 128 ? g_actors.num : 128;
+    for (int i = 0; i < count; ++i) {
+        ue::UObject* cand = static_cast<ue::UObject*>(g_actors.data[i]);
+        if (!cand || cand == actor || !ue::IsValidObject(cand)) continue;
+        if (!GetAIFightingComponent(cand)) continue; // AI combatants only
+        g_director_register(director, actor, kBehaviorAlerted, cand);
+        ++registered;
+    }
+    if (registered == 0) return;
+    if (g_director_redistribute) g_director_redistribute(actor, true, 2);
+    static int last_logged = -1;
+    if (registered != last_logged) {
+        last_logged = registered;
+        SC_LOG("fight: director assigned %d hostile candidates to companion",
+               registered);
     }
 }
 

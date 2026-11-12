@@ -619,6 +619,9 @@ void TickCompanion() {
         }
         if (g_fighter.health) snap.companion_health = GetHealth(g_fighter);
         TickFight();
+        // Fight mode only: keep the AI director feeding opponents to the
+        // bodyguard so it has duels without leaning on the player's fight.
+        if (g_mode == Mode::Fight) MaintainDirectorTarget(g_companion);
         Drive(player);
         // Invincibility flag + a periodic health top-up; cheap every ~0.5s.
         if (++g_maintain_phase >= 30) {

@@ -40,6 +40,10 @@ void EngageTargetFor(ue::UObject* actor, ue::UObject* enemy);
 // and its external swings get retargeted at the current hostile.
 void SetCompanionActor(ue::UObject* actor);
 
+// Re-assert the companion as an AI-director combat target (~2s cadence
+// internally) so the game assigns dormant enemies to it on its own.
+void MaintainDirectorTarget(ue::UObject* actor);
+
 // Replay the captured player attack on `actor`, retargeted at `target`.
 bool CompanionAttack(ue::UObject* actor, ue::UObject* target);
 
