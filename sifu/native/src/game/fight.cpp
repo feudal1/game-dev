@@ -587,7 +587,6 @@ using PlayOrderFn = unsigned char(__fastcall*)(void* self, unsigned int order_ty
                                                const void* net_order_struct,
                                                const void* play_order_infos);
 PlayOrderFn g_original_play_order = nullptr;
-bool g_order_mirroring = false;
 
 ue::UObject* LocalPlayer() {
     // The companion drive loop pushes the pawn every tick via SetPlayerActor,
@@ -634,24 +633,12 @@ unsigned char __fastcall PlayOrderHook(void* self, unsigned int order_type,
         // (invincibility suppresses damage, possibly reactions too).
         g_counter_until_ms = GetTickCount() + 900;
     }
-    // Order mirror -- kept as plumbing only. Replaying the enemy's order
-    // verbatim made the companion clone that exact swing; now the prepare
-    // hook rewrites the action's move to a random repertoire pick (same
-    // tree), so the order pipeline stays native while the move is ours.
-    // Gated on the shared jittered window so it reads as its own cadence.
-    if (!g_order_mirroring && type == 0 && net_order_struct &&
-        self != g_companion_actor && self != LocalPlayer() && g_companion_actor &&
-        g_cached_enemy && OrderReplayWindow()) {
-        g_order_mirroring = true;
-        const unsigned char ok = g_original_play_order(
-            g_companion_actor, order_type, net_order_struct, play_order_infos);
-        g_order_mirroring = false;
-        static unsigned long long mirrored = 0;
-        if (++mirrored <= 15) {
-            SC_LOG("fight: mirrored enemy attack order -> companion (result=%u)", ok);
-        }
-        if (ok) g_last_swing_ms = GetTickCount();
-    }
+    // No order mirroring: a live enemy order payload carries pointers bound
+    // to the enemy's own order/component (hit delegates included). Replaying
+    // it verbatim on the companion crashed inside OrderAttack::NotifyAttackHit
+    // when the copied delegate's target expired mid-resolution. Companion
+    // attacks come from director-issued orders (its own payloads, move
+    // mutated by the prepare hook) and the injected path instead.
     return g_original_play_order(self, order_type, net_order_struct,
                                  play_order_infos);
 }
@@ -798,7 +785,8 @@ void ResetFightForWorld() {
     g_companion_actor = nullptr;
     g_companion_attack = nullptr;
     g_player_actor = nullptr;
-    g_order_mirroring = false;
+    g_counter_until_ms = 0;
+    g_last_swing_ms = 0;
     g_director = nullptr;
     g_registered_count = 0;
     g_registered_reset_ms = 0;

@@ -477,6 +477,12 @@ void Drive(ue::UObject* player) {
         RequestDirectMove(g_companion, ue::FVector{}, false);
         InjectAnimPresentation(g_companion, ue::FVector{});
         if (fight_target) {
+            // Counter window armed but the injected path is unarmed (no
+            // player template yet): nudge the director so an attack order
+            // lands inside the window instead of wasting it.
+            if (CounterWindow() && !InjectReady()) {
+                ProdTarget(g_companion, fight_target);
+            }
             TryAttack(fight_target);
             // Stall provoker: a duel partner circling defensively produces
             // no orders to mirror, so the bodyguard stares at it forever.
