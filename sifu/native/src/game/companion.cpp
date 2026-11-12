@@ -515,8 +515,16 @@ void Drive(ue::UObject* player) {
 
 void ApplyCommand(const bridge::Command& cmd, ue::UObject* player) {
     if (_stricmp(cmd.action, "follow") == 0) {
-        g_mode = Mode::Follow;
-        snprintf(g_last_action, sizeof(g_last_action), "follow");
+        // The 8809 brain issues "follow" as its idle-default command, which
+        // silently cancelled combat mode -- target pick, the order mirror
+        // and director registration are all Fight-gated, so the bodyguard
+        // went passive and enemies ignored it too. Fight mode already falls
+        // back to the follow ring when no hostile is near, so the command
+        // only downgrades an explicitly non-combat state. To disengage for
+        // real, the brain can send "stop".
+        if (g_mode != Mode::Fight) g_mode = Mode::Follow;
+        snprintf(g_last_action, sizeof(g_last_action),
+                 g_mode == Mode::Fight ? "follow (combat kept)" : "follow");
     } else if (_stricmp(cmd.action, "stop") == 0) {
         g_mode = Mode::Stop;
         snprintf(g_last_action, sizeof(g_last_action), "stop");
