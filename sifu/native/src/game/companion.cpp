@@ -127,6 +127,10 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
     SetInvincible(pawn, false);
     SC_LOG("companion: hittable, health-buffered (invincibility OFF)");
 
+    // The clone's TargetableActorComponent exists but is unregistered until
+    // told -- without this, enemy attack sweeps pass straight through it.
+    RegisterCompanionTargetable(pawn);
+
     // Companion uses the base-game male protagonist mesh SK_M_MainChar_01 so
     // it always differs from the (modded) female player model, with its own
     // M materials/textures/physics resolved from the base pak. It may not be
@@ -400,11 +404,10 @@ void TryAttack(ue::UObject* enemy) {
     // Vary the cadence -- a metronome swing looks like it is shadowing the
     // player's own attack rhythm even when it is not.
     g_next_attack_ms = now + 1100 + (GetTickCount() % 700);
-    // Order mirror (pointer-swapped) + director orders carry combat before
-    // the player's first punch; the injected replay takes over once a
-    // player template exists. (The borrowed-handler native path prepared
-    // fine but the BT task rejected the cross-owner launch every time --
-    // and each call ate the enemy's next attack, so it is not called.)
+    // The order mirror is gone for good (clone timing + dead-pointer crash).
+    // Combat now comes from director-issued attack orders plus the injected
+    // replay, which arms itself off the companion's OWN prepare captures --
+    // no player swing required.
     if (CompanionAttack(g_companion, enemy)) {
         NoteSwing();
         snprintf(g_last_action, sizeof(g_last_action), "attack");
@@ -413,6 +416,14 @@ void TryAttack(ue::UObject* enemy) {
             SC_LOG("fight: companion attack -> %p", static_cast<void*>(enemy));
         }
     } else {
+        // Nothing to replay yet (no template): keep the duel hot so the
+        // director issues the companion real attack orders -- those swing
+        // natively AND arm the injected path via its own prepares.
+        static DWORD s_prod_ms = 0;
+        if (now - s_prod_ms > 2500) {
+            s_prod_ms = now;
+            ProdTarget(g_companion, enemy);
+        }
         static unsigned long long rejected = 0;
         if (++rejected <= 8) {
             SC_LOG("fight: CompanionAttack rejected (target=%p)",
@@ -592,18 +603,6 @@ void ApplyCommand(const bridge::Command& cmd, ue::UObject* player) {
 
 }
 
-// Shared swing window for the PlayOrder mirror in fight.cpp: an enemy's live
-// attack order can be replayed on the companion without any template, but it
-// must ride the same cadence as TryAttack so the two paths never stack.
-bool OrderReplayWindow() {
-    if (!g_companion || g_mode != Mode::Fight) return false;
-    const DWORD now = GetTickCount();
-    // A counter window lets the mirror answer an incoming attack right away;
-    // otherwise it shares the regular jittered cadence with TryAttack.
-    if (now < g_next_attack_ms && !CounterWindow()) return false;
-    g_next_attack_ms = now + 1100 + (now % 700);
-    return true;
-}
 
 void InitCompanion(std::uintptr_t base) {
     g_spawn_actor = reinterpret_cast<SpawnActorFn>(base + offsets::UWorld_SpawnActor_VecRot);
