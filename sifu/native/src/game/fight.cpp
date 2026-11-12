@@ -920,8 +920,8 @@ void MaintainDirectorTarget(ue::UObject* actor) {
     // this pass needs no GetComponentByClass sweep of its own.
     ue::FVector anchor = {};
     if (!ue::GetActorLocation(actor, &anchor)) return;
-    constexpr float kDirectorRadius = 2000.f; // 20m -- same floor, one room
-    constexpr float kDirectorDZ = 400.f;      // different floors never count
+    constexpr float kDirectorRadius = 1500.f; // 15m -- inside the duel bubble
+    constexpr float kDirectorDZ = 280.f;      // different floors never count
 
     int registered = 0, released = 0;
     for (int i = 0; i < g_hostile_count; ++i) {
@@ -1081,8 +1081,9 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
         }
         // Different floor (or past a gate the bodyguard cannot open): chasing
         // it presses into walls and -- worse -- keeps a foreign encounter
-        // flagged active, which is what locked the exit door.
-        if (fabsf(pos.Z - from.Z) > 450.f) continue;
+        // flagged active, which is what locked the exit door. ~3m is a real
+        // floor in Sifu; 280 keeps stairs/ramps while cutting balconies.
+        if (fabsf(pos.Z - from.Z) > 280.f) continue;
         const float dx = pos.X - from.X;
         const float dy = pos.Y - from.Y;
         const float dist = sqrtf(dx * dx + dy * dy);
