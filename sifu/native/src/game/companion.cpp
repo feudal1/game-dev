@@ -272,7 +272,7 @@ void TrySpawn(ue::UObject* world, ue::UObject* player) {
     SC_LOG("companion: spawned %p -- %s", static_cast<void*>(pawn), path);
 
     g_companion = pawn;
-    g_mode = Mode::Follow;
+    g_mode = Mode::Fight; // default combat; no hostiles -> falls back to the follow ring
     ConfigureAlly(pawn, player);
     snprintf(g_last_action, sizeof(g_last_action), "spawned");
     snprintf(g_debug, sizeof(g_debug), "spawned %s", path[0] ? path : "?");
