@@ -368,12 +368,12 @@ void DriveTo(ue::UObject* actor, const ue::FVector& target, const ue::FRotator& 
 void TryAttack(ue::UObject* enemy) {
     const DWORD now = GetTickCount();
     if (now < g_next_attack_ms) return;
-    if (!FightReady()) {
+    if (!InjectReady()) {
         // Do NOT consume the swing window here -- the PlayOrder mirror in
-        // fight.cpp can still fire a real enemy order without a template.
+        // fight.cpp fires real enemy orders before any template exists.
         if (!g_fight_warned) {
             g_fight_warned = true;
-            SC_LOG("fight: no move known yet -- any character's first attack seeds one");
+            SC_LOG("fight: injected path unarmed -- enemy orders + director carry combat");
         }
         snprintf(g_last_action, sizeof(g_last_action), "need_move");
         return;
@@ -398,6 +398,7 @@ void TryAttack(ue::UObject* enemy) {
 }
 
 void Drive(ue::UObject* player) {
+    SetPlayerActor(player); // keep the order hook's self-check pointer fresh
     ue::FVector pp = {}, cp = {};
     if (!ue::GetActorLocation(player, &pp) || !ue::GetActorLocation(g_companion, &cp)) return;
 

@@ -191,6 +191,11 @@ bool AddMove(const char* tree, std::int32_t index, std::int32_t depth,
 // from another character, 2 = the local player. The move identity itself
 // may come from the save file independent of these bytes.
 int g_template_source = 0;
+// Only a player-captured template replays through the injected path:
+// blobs built by order machinery (mirrored or restored) are bound to their
+// dead order objects and get rejected -- the logs showed 10/10 rejects.
+// Before the player's first swing the order mirror carries combat instead.
+ue::UObject* g_player_actor = nullptr;
 // A player capture is marked dirty and flushed to disk on the fight tick
 // cadence -- writing the file inside the attack hook would hitch every punch.
 bool g_move_dirty = false;
@@ -489,15 +494,14 @@ PlayOrderFn g_original_play_order = nullptr;
 bool g_order_mirroring = false;
 
 ue::UObject* LocalPlayer() {
-    ue::UObject* world = ue::GetWorld();
-    ue::UObject* local = world ? ue::GetPlayerCharacter(world, 0) : nullptr;
-    static ue::UObject* cached_world = nullptr;
-    static ue::UObject* cached_pawn = nullptr;
-    if (local != cached_pawn || world != cached_world) {
-        cached_world = world;
-        cached_pawn = local;
+    // The companion drive loop pushes the pawn every tick via SetPlayerActor,
+    // so this hot order path never re-queries the world. Lazy fallback covers
+    // orders arriving before the first tick.
+    if (!g_player_actor) {
+        ue::UObject* world = ue::GetWorld();
+        g_player_actor = world ? ue::GetPlayerCharacter(world, 0) : nullptr;
     }
-    return local;
+    return g_player_actor;
 }
 
 unsigned char __fastcall PlayOrderHook(void* self, unsigned int order_type,
@@ -512,7 +516,11 @@ unsigned char __fastcall PlayOrderHook(void* self, unsigned int order_type,
         SC_LOG("order: #%llu %s type=%u net=%p infos=%p", count, who, type,
                net_order_struct, play_order_infos);
     }
-    if (!g_order_mirroring && type == 0 && net_order_struct &&
+    // Bootstrap only: once a player-class template exists the injected path
+    // (plus the director's own orders on the companion) carries combat and
+    // mirroring foreign orders would just churn anims. Until then the mirror
+    // is the ONLY way the bodyguard can swing before the player ever does.
+    if (!g_order_mirroring && !InjectReady() && type == 0 && net_order_struct &&
         self != g_companion_actor && self != LocalPlayer() && g_companion_actor &&
         g_cached_enemy && OrderReplayWindow()) {
         g_order_mirroring = true;
@@ -663,6 +671,8 @@ void ResetFightForWorld() {
     g_load_attempted = false;
     g_companion_actor = nullptr;
     g_companion_attack = nullptr;
+    g_player_actor = nullptr;
+    g_order_mirroring = false;
     g_inject_until_ms = 0;
 }
 
@@ -675,6 +685,15 @@ void SetCompanionActor(ue::UObject* actor) {
     g_companion_actor = actor;
     g_companion_attack = actor ? ResolveFighter(actor).attack : nullptr;
 }
+
+// Pushed by the companion drive loop so the PlayOrder hot path never has to
+// query the world for the local pawn.
+void SetPlayerActor(ue::UObject* actor) { g_player_actor = actor; }
+
+// The injected path only launches with a player-captured template; earlier
+// captures (order-built blobs) are dead-on-arrival -- the order mirror and
+// the AI director carry combat until the player swings once.
+bool InjectReady() { return g_have_template && g_template_source == 2; }
 
 // Cheap per-tick hook from the companion drive loop: flush a captured player
 // move to disk on our own cadence instead of inside the attack hook.
@@ -894,25 +913,40 @@ void EngageTargetFor(ue::UObject* actor, ue::UObject* enemy) {
 }
 
 bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
-    if (!actor || !g_have_template || g_move_count <= 0 ||
-        !g_prepare_attack_trampoline) return false;
+    // Only a player-captured template replays -- order-built blobs are bound
+    // to dead order objects and every attempt was rejected in testing. Bail
+    // before the per-swing tree lookup so rejection loops stay cheap.
+    if (!actor || !g_have_template || g_template_source != 2 ||
+        g_move_count <= 0 || !g_prepare_attack_trampoline) return false;
 
     Fighter fighter = ResolveFighter(actor);
     if (!fighter.attack) return false;
 
-    // Pick a move from the repertoire. ~30% of swings leave the forced id
-    // unset so the game's own combo selector roams the tree -- the borrowed
-    // template bytes keep the action valid either way.
-    const MoveEntry& pick = g_moves[NextRand() % g_move_count];
+    // Pick a move from the repertoire. Borrowed (enemy-tree) entries get
+    // preferred ~60% so the companion visibly throws attacks the player did
+    // not teach; ~30% of swings leave the forced id unset so the game's own
+    // combo selector roams the tree on its own.
+    MoveEntry& pick = [&]() -> MoveEntry& {
+        int borrowed[kMaxMoves];
+        int nb = 0;
+        for (int i = 0; i < g_move_count; ++i) {
+            if (!g_move_from_player[i]) borrowed[nb++] = i;
+        }
+        if (nb > 0 && (NextRand() % 10) >= 4) {
+            return g_moves[borrowed[NextRand() % nb]];
+        }
+        return g_moves[NextRand() % g_move_count];
+    }();
     const bool force_move = (NextRand() % 10) >= 3;
 
-    // The tree the move was captured on owns the attack index; resolving it
-    // by path first keeps borrowed (non-player-tree) templates replayable.
-    ue::UObject* tree = nullptr;
-    if (pick.tree[0]) {
+    // The tree the move was captured on owns the attack index; resolved once
+    // per move and cached on the entry (FindObjectByPath walks the object
+    // table -- too expensive to run every swing).
+    ue::UObject* tree = pick.tree_obj;
+    if (!tree && pick.tree[0]) {
         wchar_t wide_path[256] = {};
         MultiByteToWideChar(CP_UTF8, 0, pick.tree, -1, wide_path, 256);
-        tree = ue::FindObjectByPath(wide_path);
+        tree = pick.tree_obj = ue::FindObjectByPath(wide_path);
     }
     if (!tree) tree = GetDefaultCombo(fighter);
     if (!tree) return false;

@@ -40,6 +40,15 @@ void EngageTargetFor(ue::UObject* actor, ue::UObject* enemy);
 // and its external swings get retargeted at the current hostile.
 void SetCompanionActor(ue::UObject* actor);
 
+// Pushed by the companion drive loop every tick -- the PlayOrder hook's
+// self-classification must not re-query the world per order.
+void SetPlayerActor(ue::UObject* actor);
+
+// True only once the delayed-action template was captured from the LOCAL
+// PLAYER this session. Order-built or restored blobs replay-reject every
+// time; the order mirror + AI director carry combat until then.
+bool InjectReady();
+
 // Re-assert the companion as an AI-director combat target (~2s cadence
 // internally) so the game assigns dormant enemies to it on its own.
 void MaintainDirectorTarget(ue::UObject* actor);
