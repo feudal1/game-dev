@@ -193,10 +193,22 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
                 if (!comp) continue;
                 char comp_name[160] = {};
                 ue::GetObjectPathName(comp, comp_name, sizeof(comp_name));
+                // Clear overrides BEFORE the recreate: SetSkeletalMesh marks
+                // the render state dirty, so the proxy rebuild sees an empty
+                // override list. Zeroing afterwards leaves the proxy holding
+                // the stale material array -- a dead pointer on the render
+                // thread (the CreateBaseMeshBatch crashes).
+                ClearMaterialOverrides(comp);
                 if (ue::CallFunction(comp, L"SetSkeletalMesh", &mp)) {
                     ++swapped;
-                    ClearMaterialOverrides(comp);
-                    SC_LOG("companion: %s <- SK_M_MainChar_01", comp_name);
+                    // No dynamic shadows either: both render-thread crashes
+                    // landed in auxiliary passes (planar reflection, then
+                    // shadow gather) on this component's scene proxy.
+                    struct ShadowOff {
+                        std::uint8_t bNewCastShadow[8];
+                    } so = {};
+                    ue::CallFunction(comp, L"SetCastShadow", &so);
+                    SC_LOG("companion: %s <- SK_M_MainChar_01 (noshadow)", comp_name);
                 } else {
                     SC_LOG("companion: %s SetSkeletalMesh did not dispatch",
                            comp_name);
@@ -728,16 +740,21 @@ void TickCompanionBody() {
             // Read the component's SkeletalMesh field (USkinnedMeshComponent
             // +0x4C0) and re-assert ours whenever it drifts.
             if (g_mesh_comp && g_male_mesh) {
-                ClearMaterialOverrides(g_mesh_comp);
                 auto** cur = reinterpret_cast<ue::UObject**>(
                     reinterpret_cast<char*>(g_mesh_comp) + 0x4C0);
                 if (*cur != g_male_mesh) {
+                    // Overrides first, then recreate: the reverse order left
+                    // the scene proxy reading a dead override array.
+                    ClearMaterialOverrides(g_mesh_comp);
                     struct SetMeshParams {
                         ue::UObject* NewMesh;
                         bool bReinitPose;
                     } mp = {g_male_mesh, true};
                     if (ue::CallFunction(g_mesh_comp, L"SetSkeletalMesh", &mp)) {
-                        ClearMaterialOverrides(g_mesh_comp);
+                        struct ShadowOff {
+                            std::uint8_t bNewCastShadow[8];
+                        } so = {};
+                        ue::CallFunction(g_mesh_comp, L"SetCastShadow", &so);
                         static int reapply_count = 0;
                         if (++reapply_count <= 5) {
                             SC_LOG("companion: mesh re-applied (outfit reset #%d)",
