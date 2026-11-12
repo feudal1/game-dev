@@ -65,6 +65,31 @@ GetTargetableFn g_get_targetable = nullptr;
 // so enemy attack sweeps pass straight through it -- "怪打不到它".
 using RegisterTargetableFn = void(__fastcall*)(ue::UObject*);
 RegisterTargetableFn g_register_targetable = nullptr;
+// UAttackComponent::SetTarget -- the pointer the hit pipeline actually
+// resolves against. BPF_ForceEnemy only steers aggro; enemy swings kept
+// aiming at the player because THIS was never retargeted.
+using SetAttackTargetFn = void(__fastcall*)(ue::UObject*, ue::UObject*);
+SetAttackTargetFn g_set_attack_target = nullptr;
+
+// TWeakObjectPtr {index, serial} at UAttackComponent+0x6B4 is the current
+// attack victim; UObject+0xC holds the object's internal index.
+constexpr std::uintptr_t kAttackCompTarget = 0x6B4;
+std::int32_t InternalIndexOf(const ue::UObject* object) {
+    if (!object) return -1;
+    std::int32_t index = -1;
+    std::memcpy(&index,
+                reinterpret_cast<const std::uint8_t*>(object) + 0x0C,
+                sizeof(index));
+    return index;
+}
+std::int32_t AttackTargetIndexOf(const ue::UObject* attack_component) {
+    if (!attack_component) return -1;
+    std::int32_t index = -1, serial = 0;
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(attack_component);
+    std::memcpy(&index, bytes + kAttackCompTarget, sizeof(index));
+    std::memcpy(&serial, bytes + kAttackCompTarget + 4, sizeof(serial));
+    return (index < 0 || serial == 0) ? -1 : index;
+}
 StaticClassFn g_ai_fighting_class = nullptr;
 TArrayRaw g_actors;
 
@@ -753,6 +778,10 @@ void InitFight(std::uintptr_t base) {
         g_register_targetable = reinterpret_cast<RegisterTargetableFn>(
             base + offsets::USCActorManager_RegisterTargetableActor);
     }
+    if (offsets::UAttackComponent_SetTarget != 0) {
+        g_set_attack_target = reinterpret_cast<SetAttackTargetFn>(
+            base + offsets::UAttackComponent_SetTarget);
+    }
     if (offsets::UAIFightingComponent_StaticClass != 0) {
         g_ai_fighting_class = reinterpret_cast<StaticClassFn>(
             base + offsets::UAIFightingComponent_StaticClass);
@@ -1196,19 +1225,48 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
 // companion so it stops sharing the player's fight. The enemy's brain
 // re-evaluates on its own cadence, so this re-asserts the moment the aim
 // pointer drifts back to the player (400ms force floor, aim check is free).
+// Pin the enemy's ATTACK component target on the companion: hit resolution
+// reads this victim slot (component+0x6B4), not the AI's aggro pointer --
+// this is why ForceEnemy alone never produced a single Hitted order.
+void PinAttackTarget(ue::UObject* enemy, ue::UObject* actor) {
+    static DWORD s_pin_ms = 0;
+    const DWORD now = GetTickCount();
+    if (static_cast<LONG>(now - s_pin_ms) < 1000) return;
+    Fighter ef = ResolveFighter(enemy);
+    if (!ef.attack) return;
+    const std::int32_t want = InternalIndexOf(actor);
+    const std::int32_t cur = AttackTargetIndexOf(ef.attack);
+    if (cur == want) {
+        s_pin_ms = now;
+        return;
+    }
+    if (g_set_attack_target) g_set_attack_target(ef.attack, actor);
+    struct Params {
+        ue::UObject* current_attacked;
+    } params = {};
+    params.current_attacked = actor;
+    ue::CallFunction(ef.attack, L"BPF_UpdateLockMoveTarget", &params);
+    s_pin_ms = now;
+    static int pin_logs = 0;
+    if (++pin_logs <= 10) {
+        SC_LOG("fight: enemy attack target pinned idx=%d -> %d (comp)",
+               cur, want);
+    }
+}
+
 void EngageTargetFor(ue::UObject* actor, ue::UObject* enemy) {
     if (!actor || !enemy || !g_ai_fighting_class) return;
     static DWORD s_last_force_ms = 0;
     const DWORD now = GetTickCount();
-    // The enemy's brain re-flips its Enemy to the player within ~1s of a
-    // force, and Sifu resolves hits against that pointer -- every swing in
-    // the gap was aimed at the player, which is exactly "怪打不到它".
-    // ReadAIEnemy is a plain memory read, so check it every tick and only
-    // re-force on an actual flip; ForceEnemy gets a 400ms spam floor.
-    if (static_cast<LONG>(now - s_last_force_ms) < 400) return;
     ue::UObject* ai = GetAIFightingComponent(enemy);
     if (!ai) return;
-    if (ReadAIEnemy(ai) == actor) return; // still aimed at the companion
+    if (ReadAIEnemy(ai) == actor) {
+        PinAttackTarget(enemy, actor); // aimed -- keep the victim slot too
+        return;
+    }
+    // The enemy's brain re-flips its Enemy to the player within ~1s of a
+    // force; re-assert on sight, with a 400ms spam floor.
+    if (static_cast<LONG>(now - s_last_force_ms) < 400) return;
     s_last_force_ms = now;
     struct Empty {} none = {};
     ue::CallFunction(ai, L"ActivateEnemyDetectionTimer", &none);
@@ -1219,8 +1277,7 @@ void EngageTargetFor(ue::UObject* actor, ue::UObject* enemy) {
     params.Actor = actor;
     params.eBehavior = kBehaviorAlerted;
     if (ue::CallFunction(ai, L"BPF_ForceEnemy", &params)) {
-        // Verify the aim actually moved: ForceEnemy only toggles behaviour,
-        // the order-issuing pipeline may keep a separate combat target.
+        PinAttackTarget(enemy, actor);
         static unsigned long long verified = 0;
         if (++verified <= 12) {
             ue::UObject* aimed = ReadAIEnemy(ai);
