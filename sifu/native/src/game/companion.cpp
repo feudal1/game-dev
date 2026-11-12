@@ -368,7 +368,9 @@ void DriveTo(ue::UObject* actor, const ue::FVector& target, const ue::FRotator& 
 void TryAttack(ue::UObject* enemy) {
     const DWORD now = GetTickCount();
     if (now < g_next_attack_ms) return;
-    g_next_attack_ms = now + 1400;
+    // Vary the cadence -- a metronome swing looks like it is shadowing the
+    // player's own attack rhythm even when it is not.
+    g_next_attack_ms = now + 1100 + (GetTickCount() % 700);
     if (!FightReady()) {
         if (!g_fight_warned) {
             g_fight_warned = true;

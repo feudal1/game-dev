@@ -861,7 +861,27 @@ bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
     g_inject_until_ms = GetTickCount() + 800;
 
     auto prepare = reinterpret_cast<PrepareAttackFn>(g_prepare_attack_trampoline);
-    const unsigned char ok = prepare(fighter.attack, rebuilt);
+    unsigned char ok = prepare(fighter.attack, rebuilt);
+    bool used_synth = false;
+
+    // Borrowed/restored blobs get rejected wholesale -- only player-fresh
+    // bytes have launched so far. Probe whether the struct actually needs
+    // more than tree/index/depth: retry once with a synthesized action.
+    if (!ok) {
+        alignas(16) std::uint8_t synth[kDelayedActionSize] = {};
+        *reinterpret_cast<ue::UObject**>(synth + kOffsetTree) = tree;
+        *reinterpret_cast<std::int32_t*>(synth + kOffsetIndex) = pick.index;
+        *reinterpret_cast<std::int32_t*>(synth + kOffsetDepth) = pick.depth;
+
+        g_forced_character = actor;
+        g_forced_attack_id = force_move ? pick.index : -1;
+        g_inject_component = fighter.attack;
+        g_inject_target = target;
+        g_inject_until_ms = GetTickCount() + 800;
+
+        ok = prepare(fighter.attack, synth);
+        used_synth = true;
+    }
 
     g_forced_character = nullptr;
     g_forced_attack_id = -1;
@@ -876,6 +896,10 @@ bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
                    pick.depth);
         }
         return false;
+    }
+    if (used_synth) {
+        SC_LOG("fight: synthesized delayed action LAUNCHED (index=0x%X) -- "
+               "presets viable without a captured template", pick.index);
     }
     return true;
 }
