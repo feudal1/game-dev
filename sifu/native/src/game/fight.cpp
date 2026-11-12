@@ -756,6 +756,30 @@ unsigned char __fastcall PlayOrderHook(void* self, unsigned int order_type,
         if (type != 0 && type != 6 && type != 37 && ++hit_orders <= 200) {
             SC_LOG("order: companion VICTIM type=%u", type);
         }
+        // Enemy swings now AIM at the companion (pinned attack-component
+        // slot) but resolve "Avoided" -- the order-level hit test still
+        // fails, same as SifuCoop's replica puppets that never take local
+        // hits. Their fix is ours: fake the presentation. ApplyDamage runs
+        // the real damage pipeline (may produce a genuine Hitted order and
+        // hit-stop); CLast Hitted is the replica reaction presenter. Health
+        // refills each tick anyway, so the damage itself is cosmetic.
+        if (type == 5 /* Avoided */) {
+            static DWORD last_fake_hit = 0;
+            const DWORD now = GetTickCount();
+            if (now - last_fake_hit > 250) {
+                last_fake_hit = now;
+                auto* victim = static_cast<ue::UObject*>(self);
+                const Fighter f = ResolveFighter(victim);
+                if (f.health) ApplyDamage(f, 5.f);
+                struct HitParams { bool ClientReplicaFastDeath; } hp = {false};
+                const bool presented = ue::CallFunction(victim, L"CLast Hitted", &hp);
+                static unsigned long long fakes = 0;
+                if (++fakes <= 10) {
+                    SC_LOG("fight: avoided-swing on companion -> faked hit presented=%d",
+                           presented ? 1 : 0);
+                }
+            }
+        }
     } else if (type == 0 && g_companion_actor && self == g_cached_enemy) {
         // The companion's duel partner throwing an attack also arms the
         // counter -- even when the hit itself produces no reaction order
