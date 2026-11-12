@@ -125,6 +125,16 @@ TArrayRaw g_director_actors; // separate buffer -- g_actors holds fighters
 // chosen target is revalidated through direct function pointers only.
 DWORD g_next_roster_ms = 0;
 ue::UObject* g_cached_enemy = nullptr;
+// Hostile roster: the "who is an AI combatant" marker test is a
+// GetComponentByClass ProcessEvent per actor -- sweeping ~86 actors every
+// 400ms was a periodic hitch. The hostile set changes slowly, so the marker
+// pass runs every 2s; the 400ms refresh only walks the marked subset with
+// native vitals reads plus one location call each. The director pass also
+// rides this list instead of sweeping on its own.
+constexpr int kHostileCap = 96;
+ue::UObject* g_hostiles[kHostileCap] = {};
+int g_hostile_count = 0;
+DWORD g_next_marker_ms = 0;
 
 // Companion identity for mirror diagnostics + redirect: the game may feed
 // the player-class clone its own attack orders (input mirroring). Our
@@ -730,6 +740,8 @@ void ResetFightForWorld() {
     }
     g_next_roster_ms = 0;
     g_actors = {};
+    g_hostile_count = 0;
+    g_next_marker_ms = 0;
     g_next_director_ms = 0;
     g_cached_enemy = nullptr;
     g_template_source = 0;
@@ -801,23 +813,19 @@ void MaintainDirectorTarget(ue::UObject* actor) {
         if (!g_director) return;
     }
 
-    g_actors.num = 0;
-    g_get_all_actors(world, g_fighting_character_class(), &g_actors);
-    if (!g_actors.data || g_actors.num <= 0) return;
-
     // Only register fighters near the companion. Registering every dormant
     // AI in the LEVEL pulled other rooms into the encounter -- the arena
-    // never flagged as cleared and the exit door stayed locked.
+    // never flagged as cleared and the exit door stayed locked. The pick
+    // scan's hostile roster is already marker-verified AI combatants, so
+    // this pass needs no GetComponentByClass sweep of its own.
     ue::FVector anchor = {};
     if (!ue::GetActorLocation(actor, &anchor)) return;
     constexpr float kDirectorRadius = 3000.f; // 30m -- one encounter bubble
 
     int registered = 0, released = 0;
-    const int count = g_actors.num < 128 ? g_actors.num : 128;
-    for (int i = 0; i < count; ++i) {
-        ue::UObject* cand = static_cast<ue::UObject*>(g_actors.data[i]);
+    for (int i = 0; i < g_hostile_count; ++i) {
+        ue::UObject* cand = g_hostiles[i];
         if (!cand || cand == actor || !ue::IsValidObject(cand)) continue;
-        if (!GetAIFightingComponent(cand)) continue; // AI combatants only
         int seen_at = -1;
         for (int j = 0; j < g_registered_count; ++j) {
             if (g_registered[j] == cand) { seen_at = j; break; }
@@ -911,31 +919,50 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
         return nullptr;
     }
 
-    ue::UObject* world = ue::GetWorld();
-    if (!world) return nullptr;
     g_next_roster_ms = now + 400;
-    g_actors.num = 0; // engine appends; resetting reuses the buffer
-    g_get_all_actors(world, g_fighting_character_class(), &g_actors);
-    if (!g_actors.data || g_actors.num <= 0) return nullptr;
 
-    // Keep the 5 nearest live hostiles; the marker check (a ProcessEvent)
-    // only runs on actors that pass the cheap filters. Cheap filters first:
-    // vitals are plain memory reads, distance needs one location call.
+    // Slow marker pass (~2s): proves AI-combatant-ness once per actor and
+    // rebuilds the roster the fast path walks.
+    if (now >= g_next_marker_ms) {
+        g_next_marker_ms = now + 2000;
+        ue::UObject* world = ue::GetWorld();
+        if (!world) return nullptr;
+        g_actors.num = 0; // engine appends; resetting reuses the buffer
+        g_get_all_actors(world, g_fighting_character_class(), &g_actors);
+        g_hostile_count = 0;
+        if (g_actors.data && g_actors.num > 0) {
+            const int count = g_actors.num < 128 ? g_actors.num : 128;
+            for (int i = 0; i < count; ++i) {
+                ue::UObject* actor = static_cast<ue::UObject*>(g_actors.data[i]);
+                if (!actor || actor == ex_a || actor == ex_b ||
+                    !ue::IsValidObject(actor)) {
+                    continue;
+                }
+                if (!IsHostileByMarker(actor, ex_a)) continue;
+                if (g_hostile_count < kHostileCap) {
+                    g_hostiles[g_hostile_count++] = actor;
+                }
+            }
+        }
+    }
+
+    // Fast path: keep the 5 nearest live hostiles out of the marked subset.
+    // Cheap filters first: vitals are plain memory reads, distance needs one
+    // location call.
     struct Candidate {
         ue::UObject* actor = nullptr;
         float dist = 0.f;
     };
     Candidate top[5] = {};
     int topn = 0;
-    int total = 0, not_hostile = 0, dead = 0, pooled = 0, too_far = 0, rejected = 0;
-    const int count = g_actors.num < 128 ? g_actors.num : 128;
-    for (int i = 0; i < count; ++i) {
-        ue::UObject* actor = static_cast<ue::UObject*>(g_actors.data[i]);
-        if (!actor || actor == ex_a || actor == ex_b || !ue::IsValidObject(actor)) {
-            ++rejected;
+    int dead = 0, pooled = 0, too_far = 0;
+    for (int i = 0; i < g_hostile_count; ++i) {
+        ue::UObject* actor = g_hostiles[i];
+        if (!actor || !ue::IsValidObject(actor)) {
+            g_hostiles[i] = g_hostiles[--g_hostile_count];
+            --i;
             continue;
         }
-        ++total;
         Fighter fighter = ResolveFighter(actor);
         if (fighter.health && (IsDead(fighter) || IsDown(fighter))) {
             ++dead;
@@ -954,10 +981,6 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
             ++too_far;
             continue;
         }
-        if (!IsHostileByMarker(actor, ex_a)) {
-            ++not_hostile;
-            continue;
-        }
         if (topn < 5 || dist < top[topn - 1].dist) {
             const int slot = topn < 5 ? topn++ : 4;
             int at = slot;
@@ -972,8 +995,8 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
         static DWORD last_empty_log = 0;
         if (now - last_empty_log > 10000) {
             last_empty_log = now;
-            SC_LOG("fight: scan empty -- actors=%d nothostile=%d dead=%d pooled=%d far=%d rejected=%d",
-                   total, not_hostile, dead, pooled, too_far, rejected);
+            SC_LOG("fight: scan empty -- hostiles=%d dead=%d pooled=%d far=%d",
+                   g_hostile_count, dead, pooled, too_far);
         }
         g_cached_enemy = nullptr;
         return nullptr;

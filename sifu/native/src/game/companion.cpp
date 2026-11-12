@@ -1,4 +1,4 @@
-#include "companion.h"
+﻿#include "companion.h"
 
 #include <windows.h>
 
@@ -58,6 +58,7 @@ Mode g_mode = Mode::Follow;
 ue::FVector g_goto = {};
 Fighter g_fighter = {};
 PresentationTargets g_ptargets = {};
+ue::UObject* g_anim_inst = nullptr; // cached at spawn -- 2 ProcessEvents/frame otherwise
 int g_maintain_phase = 0;
 int g_respawn_frames = 0;
 DWORD g_next_attack_ms = 0;
@@ -238,6 +239,7 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
     if (!g_ptargets.valid()) {
         SC_LOG("companion: presentation targets missing -- anim may not show speed");
     }
+    g_anim_inst = ue::GetAnimInstance(pawn);
 }
 
 void TrySpawn(ue::UObject* world, ue::UObject* player) {
@@ -290,7 +292,15 @@ constexpr std::uintptr_t kAnimWantedSpeed = 0x15E4;
 constexpr std::uintptr_t kAnimMinSize = 0x1600;
 
 void InjectAnimPresentation(ue::UObject* actor, const ue::FVector& velocity) {
-    ue::UObject* anim = ue::GetAnimInstance(actor);
+    // The anim instance is resolved once per body -- GetAnimInstance is a
+    // GetComponentByClass + GetAnimInstance pair of ProcessEvents and this
+    // runs every frame.
+    ue::UObject* anim = (actor == g_companion) ? g_anim_inst : nullptr;
+    if (actor == g_companion && (!anim || !ue::IsValidObject(anim))) {
+        anim = g_anim_inst = ue::GetAnimInstance(actor);
+    } else if (actor != g_companion) {
+        anim = ue::GetAnimInstance(actor);
+    }
     if (!anim) return;
     // Only write through when the instance is large enough to actually be a
     // UPlayerAnim-sized object; smaller USCAnimInstance layouts must not be
@@ -334,7 +344,7 @@ void DriveTo(ue::UObject* actor, const ue::FVector& target, const ue::FRotator& 
         TeleportActor(actor, target, rotation);
         RequestDirectMove(actor, ue::FVector{}, false);
         WritePresentationVelocity(g_ptargets, ue::FVector{});
-        SetPresentationVelocity(actor, ue::FVector{});
+        if (!g_ptargets.valid()) SetPresentationVelocity(actor, ue::FVector{});
         InjectAnimPresentation(actor, ue::FVector{});
         return;
     }
@@ -349,7 +359,7 @@ void DriveTo(ue::UObject* actor, const ue::FVector& target, const ue::FRotator& 
 
     ue::FVector pv{dx / dist * speed, dy / dist * speed, 0.f};
     WritePresentationVelocity(g_ptargets, pv);
-    SetPresentationVelocity(actor, pv);
+    if (!g_ptargets.valid()) SetPresentationVelocity(actor, pv);
     RequestDirectMove(actor, pv, false);
     InjectAnimPresentation(actor, pv);
 
@@ -413,7 +423,7 @@ void Drive(ue::UObject* player) {
 
     if (g_mode == Mode::Stop) {
         WritePresentationVelocity(g_ptargets, ue::FVector{});
-        SetPresentationVelocity(g_companion, ue::FVector{});
+        if (!g_ptargets.valid()) SetPresentationVelocity(g_companion, ue::FVector{});
         SetActorSpeedState(g_companion, 0);
         RequestDirectMove(g_companion, ue::FVector{}, false);
         InjectAnimPresentation(g_companion, ue::FVector{});
@@ -461,7 +471,7 @@ void Drive(ue::UObject* player) {
     // Close enough: stand still (and swing, when a hostile is the target).
     if (dist_xy <= stop_dist) {
         WritePresentationVelocity(g_ptargets, ue::FVector{});
-        SetPresentationVelocity(g_companion, ue::FVector{});
+        if (!g_ptargets.valid()) SetPresentationVelocity(g_companion, ue::FVector{});
         SetActorSpeedState(g_companion, 0);
         RequestDirectMove(g_companion, ue::FVector{}, false);
         InjectAnimPresentation(g_companion, ue::FVector{});
@@ -554,7 +564,9 @@ void InitCompanion(std::uintptr_t base) {
     SC_LOG("companion: ready (SpawnActor at %p)", reinterpret_cast<void*>(g_spawn_actor));
 }
 
-void TickCompanion() {
+namespace {
+
+void TickCompanionBody() {
     ue::UObject* world = ue::GetWorld();
     if (world != g_world) {
         g_world = world;
@@ -564,6 +576,7 @@ void TickCompanion() {
         g_male_mesh = nullptr;
         g_fighter = {};
         g_ptargets = {};
+        g_anim_inst = nullptr;
         g_spawn_attempted = false;
         g_respawn_frames = 0;
         ResetFightForWorld();
@@ -628,6 +641,7 @@ void TickCompanion() {
             g_male_mesh = nullptr;
             g_fighter = {};
             g_ptargets = {};
+            g_anim_inst = nullptr;
             g_respawn_frames = 120; // ~2s before trying again
         }
         if (g_enabled) {
@@ -691,4 +705,28 @@ void TickCompanion() {
     bridge::PublishSnapshot(snap);
 }
 
+} // anonymous namespace
+
+// Perf probe: "很卡" reports keep guessing at the cause, so the tick now
+// measures itself -- a 10s rolling summary separates our cost from the
+// game's own load.
+void TickCompanion() {
+    const DWORD t0 = GetTickCount();
+    TickCompanionBody();
+    const DWORD cost = GetTickCount() - t0;
+    static DWORD s_window = 0, s_max = 0, s_sum = 0, s_frames = 0, s_slow = 0;
+    if (!s_window) s_window = GetTickCount();
+    s_sum += cost;
+    ++s_frames;
+    if (cost > s_max) s_max = cost;
+    if (cost >= 4) ++s_slow;
+    const DWORD now = GetTickCount();
+    if (now - s_window >= 10000) {
+        SC_LOG("perf: companion tick avg=%lums max=%lums slow(>=4ms)=%lu/%lu frames",
+               s_frames ? s_sum / s_frames : 0, s_max, s_slow, s_frames);
+        s_window = now;
+        s_max = s_sum = s_frames = s_slow = 0;
+    }
 }
+
+} // namespace sifucoop::game
