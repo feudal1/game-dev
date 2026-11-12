@@ -106,6 +106,14 @@ DirectorRegisterFn g_director_register = nullptr;
 DirectorRedistributeFn g_director_redistribute = nullptr;
 StaticClassFn g_director_class = nullptr;
 DWORD g_next_director_ms = 0;
+ue::UObject* g_director = nullptr; // resolved once per world
+// Registration dedup: only NEW fighter pointers get registered on each
+// pass; the set resets every 30s so dropped registrations self-heal
+// without paying 86 calls every cycle.
+constexpr int kRegisteredCap = 256;
+ue::UObject* g_registered[kRegisteredCap] = {};
+int g_registered_count = 0;
+DWORD g_registered_reset_ms = 0;
 TArrayRaw g_director_actors; // separate buffer -- g_actors holds fighters
 // GetAllActorsOfClass walks the whole actor set and allocates, and re-filtering
 // the roster costs one K2_GetActorLocation (ProcessEvent) per actor -- doing
@@ -352,11 +360,28 @@ extern "C" void on_prepare_attack(void* self, const void* delayed_action) {
         *reinterpret_cast<const std::int32_t*>(bytes + kOffsetIndex);
     const std::int32_t cap_depth =
         *reinterpret_cast<const std::int32_t*>(bytes + kOffsetDepth);
+
+    // A player swing always upgrades the template source -- even when the
+    // move itself is already known (a borrowed blob may have armed first).
+    g_template_source = from_player ? 2 : (g_template_source == 0 ? 1 : g_template_source);
+
+    // Fast dedup by pointer: the pathname walk below allocates an FString and
+    // climbs the outer chain on every swing -- skip it when this exact
+    // (tree,index,depth) is already in the repertoire.
+    bool known_move = false;
+    for (int i = 0; i < g_move_count; ++i) {
+        if (g_moves[i].tree_obj == tree && g_moves[i].index == cap_index &&
+            g_moves[i].depth == cap_depth) {
+            known_move = true;
+            break;
+        }
+    }
+    if (known_move) return;
+
     char cap_tree[256] = {};
     ue::GetObjectPathName(tree, cap_tree, sizeof(cap_tree));
 
     if (from_player) {
-        g_template_source = 2;
         if (AddMove(cap_tree, cap_index, cap_depth, true)) {
             g_move_dirty = true; // flushed on the fight tick, not inside this hook
         }
@@ -366,7 +391,6 @@ extern "C" void on_prepare_attack(void* self, const void* delayed_action) {
                    count, cap_index, cap_depth, cap_tree);
         }
     } else {
-        g_template_source = 1;
         if (AddMove(cap_tree, cap_index, cap_depth, false)) {
             if (!from_companion) {
                 SC_LOG("fight: borrowed move index=0x%X depth=%d tree=%s",
@@ -381,6 +405,10 @@ extern "C" void on_prepare_attack(void* self, const void* delayed_action) {
             }
         }
     }
+    // Pin the object pointer on the repertoire entry so repeat swings take
+    // the pointer-fast path above.
+    const int at = FindMove(cap_tree, cap_index, cap_depth);
+    if (at >= 0) g_moves[at].tree_obj = tree;
 }
 
 asm(".globl fight_prepare_attack_detour\n"
@@ -491,7 +519,6 @@ using PlayOrderFn = unsigned char(__fastcall*)(void* self, unsigned int order_ty
                                                const void* net_order_struct,
                                                const void* play_order_infos);
 PlayOrderFn g_original_play_order = nullptr;
-bool g_order_mirroring = false;
 
 ue::UObject* LocalPlayer() {
     // The companion drive loop pushes the pawn every tick via SetPlayerActor,
@@ -516,20 +543,21 @@ unsigned char __fastcall PlayOrderHook(void* self, unsigned int order_type,
         SC_LOG("order: #%llu %s type=%u net=%p infos=%p", count, who, type,
                net_order_struct, play_order_infos);
     }
-    // Bootstrap only: once a player-class template exists the injected path
-    // (plus the director's own orders on the companion) carries combat and
-    // mirroring foreign orders would just churn anims. Until then the mirror
-    // is the ONLY way the bodyguard can swing before the player ever does.
-    if (!g_order_mirroring && !InjectReady() && type == 0 && net_order_struct &&
-        self != g_companion_actor && self != LocalPlayer() && g_companion_actor &&
-        g_cached_enemy && OrderReplayWindow()) {
-        g_order_mirroring = true;
-        const unsigned char ok = g_original_play_order(
-            g_companion_actor, order_type, net_order_struct, play_order_infos);
-        g_order_mirroring = false;
-        static unsigned long long mirrored = 0;
-        if (++mirrored <= 15) {
-            SC_LOG("fight: mirrored enemy attack order -> companion (result=%u)", ok);
+    // Dump the attack-order wire struct for study -- if it is self-contained
+    // params (not a dead order pointer), we can synthesize orders later and
+    // drop all template games for good.
+    if (type == 0 && net_order_struct) {
+        static int dumped = 0;
+        const char* who = "other";
+        if (self == g_companion_actor) who = "companion";
+        else if (self == LocalPlayer()) who = "PLAYER";
+        if (++dumped <= 8) {
+            const auto* b = static_cast<const unsigned char*>(net_order_struct);
+            char hex[3 * 48 + 1] = {};
+            int n = 0;
+            for (int i = 0; i < 48; ++i)
+                n += snprintf(hex + n, sizeof(hex) - n, "%02X ", b[i]);
+            SC_LOG("order: attack netstruct %s #%d: %s", who, dumped, hex);
         }
     }
     return g_original_play_order(self, order_type, net_order_struct,
@@ -672,7 +700,9 @@ void ResetFightForWorld() {
     g_companion_actor = nullptr;
     g_companion_attack = nullptr;
     g_player_actor = nullptr;
-    g_order_mirroring = false;
+    g_director = nullptr;
+    g_registered_count = 0;
+    g_registered_reset_ms = 0;
     g_inject_until_ms = 0;
 }
 
@@ -717,15 +747,21 @@ void MaintainDirectorTarget(ue::UObject* actor) {
         !g_get_all_actors || !g_ai_fighting_class) return;
     const DWORD now = GetTickCount();
     if (now < g_next_director_ms) return;
-    g_next_director_ms = now + 2000;
+    g_next_director_ms = now + 4000;
+    if (now > g_registered_reset_ms) {
+        g_registered_count = 0; // periodic heal for dropped registrations
+        g_registered_reset_ms = now + 30000;
+    }
 
     ue::UObject* world = ue::GetWorld();
     if (!world) return;
-    g_director_actors.num = 0;
-    g_get_all_actors(world, g_director_class(), &g_director_actors);
-    if (!g_director_actors.data || g_director_actors.num <= 0) return;
-    ue::UObject* director = static_cast<ue::UObject*>(g_director_actors.data[0]);
-    if (!director) return;
+    if (!g_director) {
+        g_director_actors.num = 0;
+        g_get_all_actors(world, g_director_class(), &g_director_actors);
+        if (!g_director_actors.data || g_director_actors.num <= 0) return;
+        g_director = static_cast<ue::UObject*>(g_director_actors.data[0]);
+        if (!g_director) return;
+    }
 
     g_actors.num = 0;
     g_get_all_actors(world, g_fighting_character_class(), &g_actors);
@@ -736,7 +772,15 @@ void MaintainDirectorTarget(ue::UObject* actor) {
         ue::UObject* cand = static_cast<ue::UObject*>(g_actors.data[i]);
         if (!cand || cand == actor || !ue::IsValidObject(cand)) continue;
         if (!GetAIFightingComponent(cand)) continue; // AI combatants only
-        g_director_register(director, actor, kBehaviorAlerted, cand);
+        bool seen = false;
+        for (int j = 0; j < g_registered_count; ++j) {
+            if (g_registered[j] == cand) { seen = true; break; }
+        }
+        if (seen) continue;
+        if (g_registered_count < kRegisteredCap) {
+            g_registered[g_registered_count++] = cand;
+        }
+        g_director_register(g_director, actor, kBehaviorAlerted, cand);
         ++registered;
     }
     if (registered == 0) return;
