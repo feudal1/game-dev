@@ -61,6 +61,7 @@ PresentationTargets g_ptargets = {};
 ue::UObject* g_anim_inst = nullptr; // cached at spawn -- 2 ProcessEvents/frame otherwise
 int g_maintain_phase = 0;
 int g_respawn_frames = 0;
+int g_down_frames = 0; // ~0.5s ticks spent knocked down
 DWORD g_next_attack_ms = 0;
 char g_debug[128] = "";
 char g_last_action[128] = "";
@@ -119,8 +120,12 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
     } hidden = {};
     ue::CallFunction(pawn, L"SetActorHiddenInGame", &hidden);
 
-    SetInvincible(pawn, true);
-    SC_LOG("companion: invincibility ON");
+    // NOT invincible-flagged: the flag shorts the whole damage pipeline, so
+    // enemy hits produced no reaction and no Hitted order -- "怪打不到它"
+    // plus the counter window never armed. 9999 hp refilled every ~0.5s
+    // keeps it effectively unkillable while hits land and counters trigger.
+    SetInvincible(pawn, false);
+    SC_LOG("companion: hittable, health-buffered (invincibility OFF)");
 
     // Companion uses the base-game male protagonist mesh SK_M_MainChar_01 so
     // it always differs from the (modded) female player model, with its own
@@ -383,12 +388,12 @@ void TryAttack(ue::UObject* enemy) {
     // Vary the cadence -- a metronome swing looks like it is shadowing the
     // player's own attack rhythm even when it is not.
     g_next_attack_ms = now + 1100 + (GetTickCount() % 700);
-    // Native AI path first: the duel partner's own attack handler builds and
-    // launches a real swing on the companion -- it works from the first
-    // second of the fight, no captured template needed. The injected replay
-    // (needs the player's first punch) stays as the fallback.
-    if (CompanionAttackNative(g_companion, enemy) ||
-        CompanionAttack(g_companion, enemy)) {
+    // Order mirror (pointer-swapped) + director orders carry combat before
+    // the player's first punch; the injected replay takes over once a
+    // player template exists. (The borrowed-handler native path prepared
+    // fine but the BT task rejected the cross-owner launch every time --
+    // and each call ate the enemy's next attack, so it is not called.)
+    if (CompanionAttack(g_companion, enemy)) {
         NoteSwing();
         snprintf(g_last_action, sizeof(g_last_action), "attack");
         static unsigned long long swings = 0;
@@ -695,6 +700,19 @@ void TickCompanionBody() {
             g_maintain_phase = 0;
             if (g_fighter.health && GetHealth(g_fighter) < GetMaxHealth(g_fighter)) {
                 SetHealth(g_fighter, GetMaxHealth(g_fighter));
+            }
+            // Hits can knock it down now (they land -- that is the point);
+            // no AI brain means no stand-up logic, so force it back up after
+            // ~1.5s on the floor or it lies there "fighting" nobody.
+            if (g_fighter.health && IsDown(g_fighter)) {
+                if (++g_down_frames >= 3) {
+                    SetDown(g_fighter, false);
+                    NotifyDownStateChanged(g_fighter, false);
+                    g_down_frames = 0;
+                    SC_LOG("companion: forced stand-up after knockdown");
+                }
+            } else {
+                g_down_frames = 0;
             }
             // Mesh watchdog: Sifu's outfit system re-applies the outfit mesh
             // after spawn (BeginPlay/possess), silently undoing our swap.
