@@ -11,6 +11,7 @@
 #include "../core/log.h"
 #include "../core/offsets.g.h"
 #include "actors.h"
+#include "fight.h"
 
 namespace sifucoop::game {
 namespace {
@@ -34,12 +35,13 @@ void* ObjectClass(ue::UObject* object) {
     return *reinterpret_cast<void**>(reinterpret_cast<std::uintptr_t>(object) + 0x10);
 }
 
-enum class Mode { Follow, Stop, GoTo };
+enum class Mode { Follow, Stop, GoTo, Fight };
 const char* ModeName(Mode m) {
     switch (m) {
     case Mode::Follow: return "follow";
     case Mode::Stop: return "stop";
     case Mode::GoTo: return "goto";
+    case Mode::Fight: return "fight";
     }
     return "follow";
 }
@@ -57,6 +59,8 @@ Fighter g_fighter = {};
 PresentationTargets g_ptargets = {};
 int g_maintain_phase = 0;
 int g_respawn_frames = 0;
+DWORD g_next_attack_ms = 0;
+bool g_fight_warned = false;
 char g_debug[128] = "";
 char g_last_action[128] = "";
 
@@ -354,6 +358,39 @@ void DriveTo(ue::UObject* actor, const ue::FVector& target, const ue::FRotator& 
     }
 }
 
+// Fight tick: strike the target when a captured move is ready. The replay
+// goes through PrepareToLaunchAttack on the companion's own attack component
+// with the target hook redirecting at the enemy -- so it inherits the
+// component's own launch path (montage, root motion, hit windows) and can
+// never swing at the player.
+void TryAttack(ue::UObject* enemy) {
+    const DWORD now = GetTickCount();
+    if (now < g_next_attack_ms) return;
+    g_next_attack_ms = now + 1400;
+    if (!FightReady()) {
+        if (!g_fight_warned) {
+            g_fight_warned = true;
+            SC_LOG("fight: no captured move yet -- player throws one attack to teach");
+        }
+        snprintf(g_last_action, sizeof(g_last_action), "need_move");
+        return;
+    }
+    g_fight_warned = false;
+    if (CompanionAttack(g_companion, enemy)) {
+        snprintf(g_last_action, sizeof(g_last_action), "attack");
+        static unsigned long long swings = 0;
+        if (++swings <= 12) {
+            SC_LOG("fight: companion attack -> %p", static_cast<void*>(enemy));
+        }
+    } else {
+        static unsigned long long rejected = 0;
+        if (++rejected <= 8) {
+            SC_LOG("fight: CompanionAttack rejected (target=%p)",
+                   static_cast<void*>(enemy));
+        }
+    }
+}
+
 void Drive(ue::UObject* player) {
     ue::FVector pp = {}, cp = {};
     if (!ue::GetActorLocation(player, &pp) || !ue::GetActorLocation(g_companion, &cp)) return;
@@ -361,11 +398,33 @@ void Drive(ue::UObject* player) {
     ue::FVector target = pp;
     ue::FRotator prot = {};
     ue::GetActorRotation(player, &prot);
+    ue::UObject* fight_target = nullptr;
+    float stop_dist = 80.f;
+
+    if (g_mode == Mode::Stop) {
+        WritePresentationVelocity(g_ptargets, ue::FVector{});
+        SetPresentationVelocity(g_companion, ue::FVector{});
+        SetActorSpeedState(g_companion, 0);
+        RequestDirectMove(g_companion, ue::FVector{}, false);
+        InjectAnimPresentation(g_companion, ue::FVector{});
+        return;
+    }
 
     if (g_mode == Mode::GoTo) {
         target = {static_cast<float>(g_goto.X), static_cast<float>(g_goto.Y),
                   static_cast<float>(g_goto.Z)};
-    } else if (g_mode == Mode::Follow) {
+        stop_dist = 160.f;
+    } else if (g_mode == Mode::Fight) {
+        // Bodyguard rule: chase the hostile nearest to the companion (80m
+        // reach -- beyond that the body is off fighting someone else's
+        // problem). No hostiles nearby: fall through to the follow ring.
+        fight_target = PickNearestEnemy(cp, player, g_companion, 8000.f);
+        if (fight_target) {
+            ue::GetActorLocation(fight_target, &target);
+            stop_dist = 170.f;
+        }
+    }
+    if (!fight_target && g_mode != Mode::GoTo) {
         // Hold a 1.8m ring on the companion's CURRENT side of the player.
         // Recomputing the target from player yaw every frame made the body
         // orbit whenever the player spun in place; anchoring to the
@@ -378,27 +437,23 @@ void Drive(ue::UObject* player) {
         }
         target.X = pp.X + ox / od * 180.f;
         target.Y = pp.Y + oy / od * 180.f;
-    } else { // Stop
-        WritePresentationVelocity(g_ptargets, ue::FVector{});
-        SetPresentationVelocity(g_companion, ue::FVector{});
-        SetActorSpeedState(g_companion, 0);
-        RequestDirectMove(g_companion, ue::FVector{}, false);
-        InjectAnimPresentation(g_companion, ue::FVector{});
-        return;
     }
 
     const float dx = target.X - cp.X, dy = target.Y - cp.Y;
     const float dist_xy = sqrtf(dx * dx + dy * dy);
 
-    // Close enough: stand still, but keep following rotation.
-    const float stop_dist = (g_mode == Mode::GoTo) ? 160.f : 80.f;
-    if (dist_xy <= stop_dist && g_mode != Mode::Stop) {
+    // Close enough: stand still (and swing, when a hostile is the target).
+    if (dist_xy <= stop_dist) {
         WritePresentationVelocity(g_ptargets, ue::FVector{});
         SetPresentationVelocity(g_companion, ue::FVector{});
         SetActorSpeedState(g_companion, 0);
         RequestDirectMove(g_companion, ue::FVector{}, false);
         InjectAnimPresentation(g_companion, ue::FVector{});
-        if (g_mode == Mode::GoTo) g_mode = Mode::Follow;
+        if (fight_target) {
+            TryAttack(fight_target);
+        } else if (g_mode == Mode::GoTo) {
+            g_mode = Mode::Follow;
+        }
         return;
     }
 
@@ -412,6 +467,12 @@ void ApplyCommand(const bridge::Command& cmd, ue::UObject* player) {
     } else if (_stricmp(cmd.action, "stop") == 0) {
         g_mode = Mode::Stop;
         snprintf(g_last_action, sizeof(g_last_action), "stop");
+    } else if (_stricmp(cmd.action, "attack") == 0 || _stricmp(cmd.action, "fight") == 0) {
+        // Combat mode: chase the nearest hostile and replay the player's own
+        // last move on it. Any movement order (follow/goto/stop) exits again.
+        g_mode = Mode::Fight;
+        g_next_attack_ms = 0;
+        snprintf(g_last_action, sizeof(g_last_action), "attack mode");
     } else if (_stricmp(cmd.action, "goto") == 0 || _stricmp(cmd.action, "go") == 0) {
         g_goto = {static_cast<float>(cmd.x), static_cast<float>(cmd.y), static_cast<float>(cmd.z)};
         g_mode = Mode::GoTo;
@@ -469,6 +530,7 @@ void TickCompanion() {
         g_ptargets = {};
         g_spawn_attempted = false;
         g_respawn_frames = 0;
+        ResetFightForWorld();
         if (world) {
             char level[192] = {};
             ue::GetCurrentLevelPath(level, sizeof(level));

@@ -8,6 +8,7 @@
 #include "core/offsets.g.h"
 #include "game/actors.h"
 #include "game/companion.h"
+#include "game/fight.h"
 #include "ue/reflection.h"
 
 namespace sifucoop::proxy {
@@ -130,6 +131,7 @@ DWORD WINAPI Bootstrap(LPVOID) {
                "spawning but vitals won't be readable");
     }
     sifucoop::game::InitCompanion(base);
+    sifucoop::game::InitFight(base);
     sifucoop::bridge::StartBridge();
 
     if (!sifucoop::hooks::InstallTickHook(base, engine)) {
