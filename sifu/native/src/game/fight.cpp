@@ -30,6 +30,7 @@
 #include "../core/log.h"
 #include "../core/offsets.g.h"
 #include "actors.h"
+#include "companion.h"
 
 namespace sifucoop::game {
 namespace {
@@ -471,6 +472,62 @@ void __fastcall SetNextAttackTargetHook(void* attack_component, void* target) {
     g_original_set_next_attack_target(attack_component, target);
 }
 
+// ---------------------------------------------------------------------------
+// AFightingCharacter::PlayOrder -- every order a fighter executes flows
+// through here (attack=0, dodge, hitted, ...). An ENEMY's live attack order
+// can be replayed verbatim on the companion: the order's own OnStart builds
+// a real delayed action, so the swing launches natively -- no captured
+// template needed. Bonus: that prepare lands on the companion's player-class
+// component and arms the template for the injected path from then on.
+// Replaying PLAYER orders is deliberately skipped -- the companion must not
+// shadow the player's rhythm.
+
+using PlayOrderFn = unsigned char(__fastcall*)(void* self, unsigned int order_type,
+                                               const void* net_order_struct,
+                                               const void* play_order_infos);
+PlayOrderFn g_original_play_order = nullptr;
+bool g_order_mirroring = false;
+
+ue::UObject* LocalPlayer() {
+    ue::UObject* world = ue::GetWorld();
+    ue::UObject* local = world ? ue::GetPlayerCharacter(world, 0) : nullptr;
+    static ue::UObject* cached_world = nullptr;
+    static ue::UObject* cached_pawn = nullptr;
+    if (local != cached_pawn || world != cached_world) {
+        cached_world = world;
+        cached_pawn = local;
+    }
+    return local;
+}
+
+unsigned char __fastcall PlayOrderHook(void* self, unsigned int order_type,
+                                       const void* net_order_struct,
+                                       const void* play_order_infos) {
+    const unsigned int type = order_type & 0xFF;
+    static unsigned long long count = 0;
+    if (++count <= 40) {
+        const char* who = "other";
+        if (self == g_companion_actor) who = "companion";
+        else if (self == LocalPlayer()) who = "PLAYER";
+        SC_LOG("order: #%llu %s type=%u net=%p infos=%p", count, who, type,
+               net_order_struct, play_order_infos);
+    }
+    if (!g_order_mirroring && type == 0 && net_order_struct &&
+        self != g_companion_actor && self != LocalPlayer() && g_companion_actor &&
+        g_cached_enemy && OrderReplayWindow()) {
+        g_order_mirroring = true;
+        const unsigned char ok = g_original_play_order(
+            g_companion_actor, order_type, net_order_struct, play_order_infos);
+        g_order_mirroring = false;
+        static unsigned long long mirrored = 0;
+        if (++mirrored <= 15) {
+            SC_LOG("fight: mirrored enemy attack order -> companion (result=%u)", ok);
+        }
+    }
+    return g_original_play_order(self, order_type, net_order_struct,
+                                 play_order_infos);
+}
+
 }  // namespace
 
 void InitFight(std::uintptr_t base) {
@@ -564,6 +621,21 @@ void InitFight(std::uintptr_t base) {
         SC_LOG("fight: LaunchAttack watch hook ACTIVE at %p", launch);
     } else {
         SC_LOG("fight: LaunchAttack watch hook unavailable -- no launch telemetry");
+    }
+
+    // Order mirror: replays live enemy attack orders on the companion so it
+    // can strike before the player ever swings (and arms a real template in
+    // passing). If this hook misses, the injected path still works once any
+    // player-class component produces a template.
+    auto* play_order =
+        reinterpret_cast<void*>(base + offsets::AFightingCharacter_PlayOrder);
+    if (offsets::AFightingCharacter_PlayOrder != 0 &&
+        MH_CreateHook(play_order, reinterpret_cast<void*>(&PlayOrderHook),
+                      reinterpret_cast<void**>(&g_original_play_order)) == MH_OK &&
+        MH_EnableHook(play_order) == MH_OK) {
+        SC_LOG("fight: PlayOrder hook ACTIVE at %p", play_order);
+    } else {
+        SC_LOG("fight: PlayOrder hook unavailable -- no enemy-order mirroring");
     }
 
     if (!hooks_ok) {

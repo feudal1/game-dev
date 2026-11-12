@@ -368,10 +368,9 @@ void DriveTo(ue::UObject* actor, const ue::FVector& target, const ue::FRotator& 
 void TryAttack(ue::UObject* enemy) {
     const DWORD now = GetTickCount();
     if (now < g_next_attack_ms) return;
-    // Vary the cadence -- a metronome swing looks like it is shadowing the
-    // player's own attack rhythm even when it is not.
-    g_next_attack_ms = now + 1100 + (GetTickCount() % 700);
     if (!FightReady()) {
+        // Do NOT consume the swing window here -- the PlayOrder mirror in
+        // fight.cpp can still fire a real enemy order without a template.
         if (!g_fight_warned) {
             g_fight_warned = true;
             SC_LOG("fight: no move known yet -- any character's first attack seeds one");
@@ -380,6 +379,9 @@ void TryAttack(ue::UObject* enemy) {
         return;
     }
     g_fight_warned = false;
+    // Vary the cadence -- a metronome swing looks like it is shadowing the
+    // player's own attack rhythm even when it is not.
+    g_next_attack_ms = now + 1100 + (GetTickCount() % 700);
     if (CompanionAttack(g_companion, enemy)) {
         snprintf(g_last_action, sizeof(g_last_action), "attack");
         static unsigned long long swings = 0;
@@ -526,6 +528,17 @@ void ApplyCommand(const bridge::Command& cmd, ue::UObject* player) {
     }
 }
 
+}
+
+// Shared swing window for the PlayOrder mirror in fight.cpp: an enemy's live
+// attack order can be replayed on the companion without any template, but it
+// must ride the same cadence as TryAttack so the two paths never stack.
+bool OrderReplayWindow() {
+    if (!g_companion || g_mode != Mode::Fight) return false;
+    const DWORD now = GetTickCount();
+    if (now < g_next_attack_ms) return false;
+    g_next_attack_ms = now + 1100 + (now % 700);
+    return true;
 }
 
 void InitCompanion(std::uintptr_t base) {
