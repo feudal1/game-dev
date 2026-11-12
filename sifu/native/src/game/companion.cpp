@@ -238,14 +238,8 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
     } else {
         SC_LOG("companion: SpawnDefaultController missing -- expect sliding");
     }
-    // Brain stays ALIVE (experiment): SifuCoop's notes say an active AI
-    // controller is the only path where GeNextAttackID actually fires --
-    // that is where real move variety lives, since the injected
-    // PrepareToLaunchAttack path never consults the selector and can only
-    // replay captured blobs ("只会一招"). Our drive still teleports the
-    // body; if the brain fights movement, revert this line to StopBrain.
-    if (StartBrain(pawn)) {
-        SC_LOG("companion: AI brain left RUNNING (native attack path experiment)");
+    if (StopBrain(pawn)) {
+        SC_LOG("companion: AI brain stopped (drive is the only mover)");
     }
 
     ue::UObject* pawn_social = GetSocialComponent(pawn);

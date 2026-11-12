@@ -219,13 +219,6 @@ constexpr std::size_t kDelayedActionSize = 192;
 std::uint8_t g_attack_template[kDelayedActionSize] = {};
 bool g_have_template = false; // set only by an in-session capture
 
-// Scratch copy of an enemy's attack-order payload: when its attack-component
-// victim slot is pinned on the companion, the order's baked victim is still
-// the player, so the hit test whiffs. The original call gets a copy with
-// every player-pointer slot repointed at the companion.
-constexpr std::size_t kOrderPayloadCopy = 512;
-std::uint8_t g_order_scratch[kOrderPayloadCopy] = {};
-
 // Move repertoire: every distinct attack the player throws joins the list
 // (and is persisted); borrowed attacks add session-only variety. Each swing
 // picks one at random, and some swings skip forcing entirely so the combo
@@ -824,75 +817,14 @@ unsigned char __fastcall PlayOrderHook(void* self, unsigned int order_type,
         // (invincibility suppresses damage, possibly reactions too).
         g_counter_until_ms = GetTickCount() + 900;
     }
-    // Victim retarget, on the ENEMY's own order: the attack-component slot
-    // is pinned on the companion but the order payload still bakes the
-    // player as victim, so the hit test resolves vs the player and whiffs
-    // ("怪打不中"). Feed the original call a copy with every player-pointer
-    // slot repointed at the companion. This is the enemy's own live order
-    // -- every other pointer stays bound to the swinging enemy, which
-    // outlives its own attack, so no dead-pointer risk (unlike the deleted
-    // cross-actor mirror that replayed the payload on the companion).
-    if (type == 0 && self != g_companion_actor && g_companion_actor &&
-        net_order_struct && ue::RangeReadable(net_order_struct, kOrderPayloadCopy)) {
-        ue::UObject* player = LocalPlayer();
-        const Fighter ef = ResolveFighter(static_cast<ue::UObject*>(self));
-        if (player && ef.attack &&
-            AttackTargetIndexOf(ef.attack) == InternalIndexOf(g_companion_actor)) {
-            std::memcpy(g_order_scratch, net_order_struct, kOrderPayloadCopy);
-            int swapped = 0;
-            for (std::size_t off = 0; off + sizeof(void*) <= kOrderPayloadCopy;
-                 off += sizeof(void*)) {
-                auto** slot = reinterpret_cast<ue::UObject**>(g_order_scratch + off);
-                if (*slot == player) { *slot = g_companion_actor; ++swapped; }
-            }
-            // No raw player pointer: the victim may ride as a TWeakObjectPtr
-            // {index, serial}. Find every int32 matching the player's
-            // internal index and log the offsets -- one of them is the baked
-            // victim; we patch it with the companion's live weak pair read
-            // straight out of the pinned attack-component slot.
-            const std::int32_t player_idx = InternalIndexOf(player);
-            const std::int32_t comp_idx = InternalIndexOf(g_companion_actor);
-            const std::int32_t self_idx = InternalIndexOf(
-                static_cast<ue::UObject*>(self));
-            const auto* raw = static_cast<const std::uint8_t*>(net_order_struct);
-            static unsigned long long probed = 0;
-            if (swapped == 0 && player_idx >= 0 && ++probed <= 8) {
-                char hits[256] = {};
-                int hn = 0;
-                ue::FVector pp = {}, ep = {};
-                ue::GetActorLocation(player, &pp);
-                ue::GetActorLocation(static_cast<ue::UObject*>(self), &ep);
-                for (std::size_t off = 0; off + 4 <= kOrderPayloadCopy; off += 4) {
-                    std::int32_t v = -1;
-                    std::memcpy(&v, raw + off, 4);
-                    if (v == player_idx && hn < 60)
-                        hn += snprintf(hits + hn, sizeof(hits) - hn, "P@%zX,", off);
-                    else if (v == comp_idx && hn < 60)
-                        hn += snprintf(hits + hn, sizeof(hits) - hn, "C@%zX,", off);
-                    else if (v == self_idx && hn < 60)
-                        hn += snprintf(hits + hn, sizeof(hits) - hn, "E@%zX,", off);
-                    // Baked positions: the order may store the victim's
-                    // world location, not a pointer. Float compare with an
-                    // epsilon for transport quantization.
-                    float fv = 0.f;
-                    std::memcpy(&fv, raw + off, 4);
-                    if (hn < 60 && ((fabsf(fv - pp.X) < 1.f && fv != 0.f) ||
-                                    (fabsf(fv - pp.Z) < 1.f && fv != 0.f))) {
-                        hn += snprintf(hits + hn, sizeof(hits) - hn, "Ppos@%zX,", off);
-                    }
-                }
-                SC_LOG("fight: order victim probe -- p=%d c=%d e=%d at [%s]",
-                       player_idx, comp_idx, self_idx, hits);
-            }
-            static unsigned long long retargeted = 0;
-            if (++retargeted <= 15) {
-                SC_LOG("fight: enemy attack order victim player->companion "
-                       "(%d slots)", swapped);
-            }
-            return g_original_play_order(self, order_type, g_order_scratch,
-                                         play_order_infos);
-        }
-    }
+    // Victim retarget DELETED: the probe proved the enemy's attack order
+    // carries NO victim reference in the first 512 bytes (no player pointer,
+    // no player index) -- hit resolution reads the victim elsewhere, so the
+    // rewrite could never work, and feeding a byte-copied payload back into
+    // the live order pipeline reintroduced the NotifyAttackHit crash
+    // (delegate fields bound to data we duplicated). Pinning the attack
+    // component slot stays; orders still resolve "Avoided" and get the
+    // faked-impact presentation below.
     // Order mirror DELETED (third and final time): every incarnation was a
     // clone by construction -- the enemy's timing AND the order's baked
     // attack data, so the companion visibly copied the enemy's swing and
