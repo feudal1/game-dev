@@ -165,6 +165,20 @@ constexpr int kHostileCap = 96;
 ue::UObject* g_hostiles[kHostileCap] = {};
 int g_hostile_count = 0;
 DWORD g_next_marker_ms = 0;
+// Per-hostile cached position, refreshed round-robin a slice per scan
+// instead of one ProcessEvent per hostile per pass -- 80+ location calls in
+// a single frame was the periodic 16ms hitch ("会卡").
+ue::FVector g_hostile_pos[kHostileCap] = {};
+int g_hostile_pos_cursor = 0;
+// Marker pass runs chunked over several scan ticks: the actor list is
+// fetched once, then ~10 hostility tests (GetComponentByClass ProcessEvent
+// each) run per visit until the array is walked. The new roster is built in
+// a staging list and swapped in one shot -- a half-rebuilt roster made the
+// fast path blind to nearby hostiles for seconds at a time.
+ue::UObject* g_hostiles_next[kHostileCap] = {};
+ue::FVector g_hostile_pos_next[kHostileCap] = {};
+int g_hostile_next_count = 0;
+int g_marker_index = 0;
 
 // Companion identity for mirror diagnostics + redirect: the game may feed
 // the player-class clone its own attack orders (input mirroring). Our
@@ -989,6 +1003,9 @@ void ResetFightForWorld() {
     g_next_roster_ms = 0;
     g_actors = {};
     g_hostile_count = 0;
+    g_hostile_next_count = 0;
+    g_marker_index = 0;
+    g_hostile_pos_cursor = 0;
     g_next_marker_ms = 0;
     g_next_director_ms = 0;
     g_cached_enemy = nullptr;
@@ -1119,18 +1136,19 @@ void MaintainDirectorTarget(ue::UObject* actor) {
         for (int j = 0; j < g_registered_count; ++j) {
             if (g_registered[j] == cand) { seen_at = j; break; }
         }
-        ue::FVector cpos = {};
-        bool in_range = false;
-        if (ue::GetActorLocation(cand, &cpos)) {
-            const float dx = cpos.X - anchor.X;
-            const float dy = cpos.Y - anchor.Y;
-            const float dz = fabsf(cpos.Z - anchor.Z);
-            // XY bubble + floor gate: a squared 3D range used to register
-            // enemies one floor up/down, which is how foreign encounters
-            // stayed flagged and the door stayed locked.
-            in_range = dx * dx + dy * dy <= kDirectorRadius * kDirectorRadius &&
-                       dz <= kDirectorDZ;
-        }
+        // Cached position (refreshed round-robin by the pick scan) -- a
+        // live K2_GetActorLocation per hostile every 4s was another spike;
+        // a couple seconds of staleness is fine for a 10m bubble.
+        const ue::FVector cpos = g_hostile_pos[i];
+        const float dx = cpos.X - anchor.X;
+        const float dy = cpos.Y - anchor.Y;
+        const float dz = fabsf(cpos.Z - anchor.Z);
+        // XY bubble + floor gate: a squared 3D range used to register
+        // enemies one floor up/down, which is how foreign encounters
+        // stayed flagged and the door stayed locked.
+        const bool in_range =
+            dx * dx + dy * dy <= kDirectorRadius * kDirectorRadius &&
+            dz <= kDirectorDZ;
         if (!in_range) {
             // A stale registration from an earlier room keeps that room's
             // encounter flagged active (locked door). Give it back.
@@ -1215,33 +1233,65 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
     g_next_roster_ms = now + 400;
 
     // Slow marker pass (~2s): proves AI-combatant-ness once per actor and
-    // rebuilds the roster the fast path walks.
-    if (now >= g_next_marker_ms) {
-        g_next_marker_ms = now + 2000;
+    // rebuilds the roster the fast path walks. CHUNKED across scan visits --
+    // each visit tests ~10 actors so the ProcessEvent cost amortises instead
+    // of spiking one frame with ~86 GetComponentByClass calls.
+    if (g_marker_index > 0 || now >= g_next_marker_ms) {
         ue::UObject* world = ue::GetWorld();
         if (!world) return nullptr;
-        g_actors.num = 0; // engine appends; resetting reuses the buffer
-        g_get_all_actors(world, g_fighting_character_class(), &g_actors);
-        g_hostile_count = 0;
+        if (g_marker_index == 0) {
+            g_actors.num = 0; // engine appends; resetting reuses the buffer
+            g_get_all_actors(world, g_fighting_character_class(), &g_actors);
+            g_hostile_next_count = 0;
+        }
         if (g_actors.data && g_actors.num > 0) {
             const int count = g_actors.num < 128 ? g_actors.num : 128;
-            for (int i = 0; i < count; ++i) {
-                ue::UObject* actor = static_cast<ue::UObject*>(g_actors.data[i]);
+            const int end = g_marker_index + 10 < count ? g_marker_index + 10
+                                                        : count;
+            for (; g_marker_index < end; ++g_marker_index) {
+                ue::UObject* actor =
+                    static_cast<ue::UObject*>(g_actors.data[g_marker_index]);
                 if (!actor || actor == ex_a || actor == ex_b ||
                     !ue::IsValidObject(actor)) {
                     continue;
                 }
                 if (!IsHostileByMarker(actor, ex_a)) continue;
-                if (g_hostile_count < kHostileCap) {
-                    g_hostiles[g_hostile_count++] = actor;
+                if (g_hostile_next_count < kHostileCap) {
+                    g_hostiles_next[g_hostile_next_count] = actor;
+                    ue::GetActorLocation(actor,
+                                         &g_hostile_pos_next[g_hostile_next_count]);
+                    ++g_hostile_next_count;
                 }
             }
+            if (g_marker_index >= count) {
+                // Full pass done -- swap the staged roster in atomically.
+                memcpy(g_hostiles, g_hostiles_next,
+                       g_hostile_next_count * sizeof(g_hostiles[0]));
+                memcpy(g_hostile_pos, g_hostile_pos_next,
+                       g_hostile_next_count * sizeof(g_hostile_pos[0]));
+                g_hostile_count = g_hostile_next_count;
+                g_marker_index = 0;
+                g_hostile_pos_cursor = 0;
+                g_next_marker_ms = now + 2000;
+            }
+        } else {
+            g_marker_index = 0;
+            g_next_marker_ms = now + 2000;
         }
     }
 
+    // Refresh a slice of cached positions each scan (~12 per visit) instead
+    // of a ProcessEvent location call on every hostile every 400ms.
+    for (int r = 0; r < 12 && g_hostile_count > 0; ++r) {
+        g_hostile_pos_cursor = (g_hostile_pos_cursor + 1) % g_hostile_count;
+        ue::UObject* a = g_hostiles[g_hostile_pos_cursor];
+        if (a && ue::IsValidObject(a)) ue::GetActorLocation(a, &g_hostile_pos[g_hostile_pos_cursor]);
+    }
+
     // Fast path: keep the 5 nearest live hostiles out of the marked subset.
-    // Cheap filters first: vitals are plain memory reads, distance needs one
-    // location call.
+    // Cheap filters first: vitals are plain memory reads, distance uses the
+    // cached position (refreshed above; a couple seconds stale at worst --
+    // good enough for a 10m selection bubble).
     struct Candidate {
         ue::UObject* actor = nullptr;
         float dist = 0.f;
@@ -1253,6 +1303,9 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
         ue::UObject* actor = g_hostiles[i];
         if (!actor || !ue::IsValidObject(actor)) {
             g_hostiles[i] = g_hostiles[--g_hostile_count];
+            g_hostile_pos[i] = g_hostile_pos[g_hostile_count];
+            if (g_hostile_pos_cursor >= g_hostile_count)
+                g_hostile_pos_cursor = 0;
             --i;
             continue;
         }
@@ -1261,8 +1314,7 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
             ++dead;
             continue;
         }
-        ue::FVector pos = {};
-        if (!ue::GetActorLocation(actor, &pos)) continue;
+        const ue::FVector pos = g_hostile_pos[i];
         if (IsPooled(pos)) {
             ++pooled; // parked far away in the void
             continue;
@@ -1359,8 +1411,14 @@ void PinAttackTarget(ue::UObject* enemy, ue::UObject* actor) {
 
 void EngageTargetFor(ue::UObject* actor, ue::UObject* enemy) {
     if (!actor || !enemy || !g_ai_fighting_class) return;
+    // Two ProcessEvents per visit (GetComponentByClass + BPF_GetEnemy) --
+    // running every tick was a steady ~1ms/frame tax. 200ms cadence is far
+    // inside the enemy brain's re-evaluation window.
+    static DWORD s_aim_check_ms = 0;
     static DWORD s_last_force_ms = 0;
     const DWORD now = GetTickCount();
+    if (static_cast<LONG>(now - s_aim_check_ms) < 200) return;
+    s_aim_check_ms = now;
     ue::UObject* ai = GetAIFightingComponent(enemy);
     if (!ai) return;
     if (ReadAIEnemy(ai) == actor) {
