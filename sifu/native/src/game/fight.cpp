@@ -568,16 +568,17 @@ void* g_inject_target = nullptr;
 int __fastcall GeNextAttackIDHook(const void* self, const void* character,
                                   const void* combo, unsigned int transition,
                                   void* trace) {
+    int result = 0;
+    const char* src = "orig";
     if (g_forced_attack_id >= 0 && character == g_forced_character) {
-        const int forced = g_forced_attack_id;
+        result = g_forced_attack_id;
         g_forced_attack_id = -1;
         g_forced_character = nullptr;
-        return forced;
-    }
-    // The companion's own selector calls (game-driven or otherwise): pick a
-    // random repertoire move that lives on THIS combo tree, so mirrored or
-    // naturally-chosen swings still come out varied.
-    if (character == g_companion_actor && g_move_count > 0) {
+        src = "forced";
+    } else if (character == g_companion_actor && g_move_count > 0) {
+        // The companion's own selector calls (game-driven or otherwise): pick a
+        // random repertoire move that lives on THIS combo tree, so director or
+        // naturally-chosen swings still come out varied.
         int matches[kMaxMoves];
         int n = 0;
         for (int i = 0; i < g_move_count && n < kMaxMoves; ++i) {
@@ -588,9 +589,23 @@ int __fastcall GeNextAttackIDHook(const void* self, const void* character,
             }
             if (g_moves[i].tree_obj == combo) matches[n++] = i;
         }
-        if (n > 0) return g_moves[matches[NextRand() % n]].index;
+        if (n > 0) {
+            result = g_moves[matches[NextRand() % n]].index;
+            src = "companion";
+        } else {
+            result = g_original_next_attack_id(self, character, combo, transition, trace);
+        }
+    } else {
+        result = g_original_next_attack_id(self, character, combo, transition, trace);
     }
-    return g_original_next_attack_id(self, character, combo, transition, trace);
+    // "只会出最后一招" diagnosis: is the companion's selector even matching
+    // our branches, and what id comes out?
+    static unsigned long long sel = 0;
+    if (++sel <= 20) {
+        SC_LOG("sel #%llu char=%p (comp=%p) src=%s id=0x%X",
+               sel, character, static_cast<void*>(g_companion_actor), src, result);
+    }
+    return result;
 }
 
 void __fastcall SetNextAttackTargetHook(void* attack_component, void* target) {
@@ -1177,7 +1192,15 @@ void EngageTargetFor(ue::UObject* actor, ue::UObject* enemy) {
     params.Actor = actor;
     params.eBehavior = kBehaviorAlerted;
     if (ue::CallFunction(ai, L"BPF_ForceEnemy", &params)) {
-        SC_LOG("fight: hostile %p turned onto companion", static_cast<void*>(enemy));
+        // Verify the aim actually moved: ForceEnemy only toggles behaviour,
+        // the order-issuing pipeline may keep a separate combat target.
+        static unsigned long long verified = 0;
+        if (++verified <= 12) {
+            ue::UObject* aimed = ReadAIEnemy(ai);
+            SC_LOG("fight: hostile %p forced -> enemy-now=%p (comp=%p player=%p)",
+                   static_cast<void*>(enemy), static_cast<void*>(aimed),
+                   static_cast<void*>(actor), static_cast<void*>(g_player_actor));
+        }
     }
 }
 
@@ -1235,6 +1258,12 @@ bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
     // The actual LaunchAttack fires a few ms after prepare succeeds; mark
     // the window so the launch watcher can attribute it.
     g_inject_until_ms = GetTickCount() + 800;
+
+    static unsigned long long inject_logs = 0;
+    if (++inject_logs <= 15) {
+        SC_LOG("fight: inject pick index=0x%X depth=%d forced=%d",
+               pick.index, pick.depth, force_move ? 1 : 0);
+    }
 
     auto prepare = reinterpret_cast<PrepareAttackFn>(g_prepare_attack_trampoline);
     unsigned char ok = prepare(fighter.attack, rebuilt);
