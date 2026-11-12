@@ -81,6 +81,16 @@ bool IsCompanionAlive() {
     return true;
 }
 
+// UPrimitiveComponent::OverrideMaterials sits at +0x490 (SDK dump). The clone
+// copies the player's outfit overrides, so swapped components render the
+// player's material set (wrong textures / blank parts) unless it is cleared.
+void ClearMaterialOverrides(ue::UObject* comp) {
+    if (!comp) return;
+    auto* num = reinterpret_cast<std::int32_t*>(
+        reinterpret_cast<char*>(comp) + 0x498);
+    if (*num != 0) *num = 0;
+}
+
 void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
     // Same faction as the player -> allies, same trick SifuCoop uses for the
     // co-op partner's body (coop mode), not the versus flip.
@@ -175,6 +185,7 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
                 ue::GetObjectPathName(comp, comp_name, sizeof(comp_name));
                 if (ue::CallFunction(comp, L"SetSkeletalMesh", &mp)) {
                     ++swapped;
+                    ClearMaterialOverrides(comp);
                     SC_LOG("companion: %s <- SK_M_MainChar_01", comp_name);
                 } else {
                     SC_LOG("companion: %s SetSkeletalMesh did not dispatch",
@@ -544,6 +555,7 @@ void TickCompanion() {
             // Read the component's SkeletalMesh field (USkinnedMeshComponent
             // +0x4C0) and re-assert ours whenever it drifts.
             if (g_mesh_comp && g_male_mesh) {
+                ClearMaterialOverrides(g_mesh_comp);
                 auto** cur = reinterpret_cast<ue::UObject**>(
                     reinterpret_cast<char*>(g_mesh_comp) + 0x4C0);
                 if (*cur != g_male_mesh) {
@@ -552,6 +564,7 @@ void TickCompanion() {
                         bool bReinitPose;
                     } mp = {g_male_mesh, true};
                     if (ue::CallFunction(g_mesh_comp, L"SetSkeletalMesh", &mp)) {
+                        ClearMaterialOverrides(g_mesh_comp);
                         static int reapply_count = 0;
                         if (++reapply_count <= 5) {
                             SC_LOG("companion: mesh re-applied (outfit reset #%d)",
