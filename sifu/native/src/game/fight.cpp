@@ -60,6 +60,11 @@ StaticClassFn g_fighting_character_class = nullptr;
 // (every FightingCharacter reports 0), so this is the real enemy test.
 using GetTargetableFn = ue::UObject*(__fastcall*)(const ue::UObject*);
 GetTargetableFn g_get_targetable = nullptr;
+// The actor-manager registration that makes a body selectable by enemy AI:
+// a spawned clone HAS a TargetableActorComponent but is never registered,
+// so enemy attack sweeps pass straight through it -- "怪打不到它".
+using RegisterTargetableFn = void(__fastcall*)(ue::UObject*);
+RegisterTargetableFn g_register_targetable = nullptr;
 StaticClassFn g_ai_fighting_class = nullptr;
 TArrayRaw g_actors;
 
@@ -702,6 +707,10 @@ void InitFight(std::uintptr_t base) {
         g_get_targetable = reinterpret_cast<GetTargetableFn>(
             base + offsets::UTargetableActorHelper_GetTargetableActorComponent);
     }
+    if (offsets::USCActorManager_RegisterTargetableActor != 0) {
+        g_register_targetable = reinterpret_cast<RegisterTargetableFn>(
+            base + offsets::USCActorManager_RegisterTargetableActor);
+    }
     if (offsets::UAIFightingComponent_StaticClass != 0) {
         g_ai_fighting_class = reinterpret_cast<StaticClassFn>(
             base + offsets::UAIFightingComponent_StaticClass);
@@ -855,6 +864,19 @@ bool FightReady() {
 void SetCompanionActor(ue::UObject* actor) {
     g_companion_actor = actor;
     g_companion_attack = actor ? ResolveFighter(actor).attack : nullptr;
+}
+
+// SifuCoop's puppet trick: fetch the clone's TargetableActorComponent and
+// register it with the actor manager so enemy AI/hit sweeps can select it.
+void RegisterCompanionTargetable(ue::UObject* actor) {
+    if (!actor || !g_get_targetable || !g_register_targetable) return;
+    ue::UObject* targetable = g_get_targetable(actor);
+    if (targetable) {
+        g_register_targetable(targetable);
+        SC_LOG("companion: targetable component registered for enemy AI");
+    } else {
+        SC_LOG("companion: targetable component MISSING -- enemies cannot aim it");
+    }
 }
 
 // Pushed by the companion drive loop so the PlayOrder hot path never has to

@@ -127,6 +127,10 @@ void ConfigureAlly(ue::UObject* pawn, ue::UObject* player) {
     SetInvincible(pawn, false);
     SC_LOG("companion: hittable, health-buffered (invincibility OFF)");
 
+    // The clone's TargetableActorComponent exists but is unregistered until
+    // told -- without this, enemy attack sweeps pass straight through it.
+    RegisterCompanionTargetable(pawn);
+
     // Companion uses the base-game male protagonist mesh SK_M_MainChar_01 so
     // it always differs from the (modded) female player model, with its own
     // M materials/textures/physics resolved from the base pak. It may not be

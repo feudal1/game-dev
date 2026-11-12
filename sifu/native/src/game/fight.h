@@ -79,4 +79,8 @@ void NoteSwing();
 // redistribute so a defensively circling enemy starts feeding orders again.
 void ProdTarget(ue::UObject* actor, ue::UObject* enemy);
 
+// Register the clone's TargetableActorComponent with the actor manager so
+// enemy AI and attack sweeps can actually select it as a victim.
+void RegisterCompanionTargetable(ue::UObject* actor);
+
 }
