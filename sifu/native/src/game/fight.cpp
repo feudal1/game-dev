@@ -439,17 +439,25 @@ extern "C" void on_prepare_attack(void* self, const void* delayed_action) {
 
     TryLoadSavedMove(); // cheap after first call; keeps the repertoire seeded
 
-    std::memcpy(g_attack_template, bytes, kDelayedActionSize);
-    g_have_template = true;
+    // Template blob only from components whose struct replays cleanly on
+    // the companion: the player and the companion itself (a player-class
+    // clone -- the game builds a real, live delayed action for it). Enemy
+    // prepares still feed the repertoire below but must NOT overwrite the
+    // template: their blobs were rejected 10/10 and clobbered the good one.
+    if (from_player) {
+        std::memcpy(g_attack_template, bytes, kDelayedActionSize);
+        g_have_template = true;
+        g_template_source = 2;
+    } else if (from_companion) {
+        std::memcpy(g_attack_template, bytes, kDelayedActionSize);
+        g_have_template = true;
+        if (g_template_source != 2) g_template_source = 3;
+    }
 
     const std::int32_t cap_index =
         *reinterpret_cast<const std::int32_t*>(bytes + kOffsetIndex);
     const std::int32_t cap_depth =
         *reinterpret_cast<const std::int32_t*>(bytes + kOffsetDepth);
-
-    // A player swing always upgrades the template source -- even when the
-    // move itself is already known (a borrowed blob may have armed first).
-    g_template_source = from_player ? 2 : (g_template_source == 0 ? 1 : g_template_source);
 
     // Fast dedup by pointer: the pathname walk below allocates an FString and
     // climbs the outer chain on every swing -- skip it when this exact
@@ -621,12 +629,6 @@ using PrepareNextAIAttackFn = unsigned char(__fastcall*)(void* attack_handler);
 LaunchAIAttackFn g_launch_ai_attack = nullptr;
 GetAttackHandlerFn g_get_attack_handler = nullptr;
 PrepareNextAIAttackFn g_prepare_next_ai_attack = nullptr;
-// Scratch copy of a mirrored order payload: every recognised actor pointer
-// inside gets swapped enemy<->companion before replay so hit resolution can
-// never write through a dead enemy's slot.
-constexpr std::size_t kOrderPayloadCopy = 512;
-std::uint8_t g_order_scratch[kOrderPayloadCopy] = {};
-bool g_order_mirroring = false;
 
 ue::UObject* LocalPlayer() {
     // The companion drive loop pushes the pawn every tick via SetPlayerActor,
@@ -673,41 +675,12 @@ unsigned char __fastcall PlayOrderHook(void* self, unsigned int order_type,
         // (invincibility suppresses damage, possibly reactions too).
         g_counter_until_ms = GetTickCount() + 900;
     }
-    // Order mirror, take two: replaying the enemy's live payload verbatim
-    // crashed in OrderAttack::NotifyAttackHit -- the struct carries actor
-    // pointers (instigator, target, components) that can die mid-swing, and
-    // the hit resolution then writes through a stale pointer. The payload
-    // is now COPIED and every recognised actor/component pointer is swapped
-    // to its counterpart: enemy->companion (immortal, never expires) and
-    // whatever the enemy was aiming at -> the enemy itself, so the mirrored
-    // swing also lands on the right victim.
-    if (!g_order_mirroring && type == 0 && net_order_struct &&
-        self != g_companion_actor && self != LocalPlayer() && g_companion_actor &&
-        g_cached_enemy && OrderReplayWindow() &&
-        ue::RangeReadable(net_order_struct, kOrderPayloadCopy)) {
-        std::memcpy(g_order_scratch, net_order_struct, kOrderPayloadCopy);
-        const Fighter enemy_f = ResolveFighter(static_cast<ue::UObject*>(self));
-        const Fighter comp_f = ResolveFighter(g_companion_actor);
-        ue::UObject* player = LocalPlayer();
-        for (std::size_t off = 0; off + sizeof(void*) <= kOrderPayloadCopy;
-             off += sizeof(void*)) {
-            auto** slot = reinterpret_cast<ue::UObject**>(g_order_scratch + off);
-            if (*slot == self) *slot = g_companion_actor;
-            else if (*slot == g_companion_actor) *slot = static_cast<ue::UObject*>(self);
-            else if (enemy_f.attack && *slot == enemy_f.attack) *slot = comp_f.attack;
-            else if (comp_f.attack && *slot == comp_f.attack) *slot = enemy_f.attack;
-            else if (player && *slot == player) *slot = static_cast<ue::UObject*>(self);
-        }
-        g_order_mirroring = true;
-        const unsigned char ok = g_original_play_order(
-            g_companion_actor, order_type, g_order_scratch, play_order_infos);
-        g_order_mirroring = false;
-        static unsigned long long mirrored = 0;
-        if (++mirrored <= 15) {
-            SC_LOG("fight: mirrored enemy attack order -> companion (result=%u)", ok);
-        }
-        if (ok) g_last_swing_ms = GetTickCount();
-    }
+    // Order mirror DELETED (third and final time): every incarnation was a
+    // clone by construction -- the enemy's timing AND the order's baked
+    // attack data, so the companion visibly copied the enemy's swing and
+    // the enemy-alliance damage dealt 0. The first version also crashed in
+    // NotifyAttackHit through a dead actor pointer. The companion now
+    // swings via director orders and the injected path only.
     return g_original_play_order(self, order_type, net_order_struct,
                                  play_order_infos);
 }
@@ -888,10 +861,11 @@ void SetCompanionActor(ue::UObject* actor) {
 // query the world for the local pawn.
 void SetPlayerActor(ue::UObject* actor) { g_player_actor = actor; }
 
-// The injected path only launches with a player-captured template; earlier
-// captures (order-built blobs) are dead-on-arrival -- the order mirror and
-// the AI director carry combat until the player swings once.
-bool InjectReady() { return g_have_template && g_template_source == 2; }
+// The injected path launches once ANY safe template exists: player (2) or
+// the companion's own component (3) -- both fresh, live structs. Enemy
+// captures are dead-on-arrival and no longer touch the template, and the
+// order mirror is gone entirely.
+bool InjectReady() { return g_have_template && g_template_source >= 2; }
 
 // Cheap per-tick hook from the companion drive loop: flush a captured player
 // move to disk on our own cadence instead of inside the attack hook.
@@ -1183,10 +1157,12 @@ void EngageTargetFor(ue::UObject* actor, ue::UObject* enemy) {
 }
 
 bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
-    // Only a player-captured template replays -- order-built blobs are bound
-    // to dead order objects and every attempt was rejected in testing. Bail
-    // before the per-swing tree lookup so rejection loops stay cheap.
-    if (!actor || !g_have_template || g_template_source != 2 ||
+    // Sources 2 (player) and 3 (the companion's own component) both hold
+    // fresh, live delayed-action structs that replay cleanly. Enemy
+    // captures never write the template anymore -- their blobs were bound
+    // to dead order objects and rejected 10/10. Bail before the per-swing
+    // tree lookup so rejection loops stay cheap.
+    if (!actor || !g_have_template || g_template_source < 2 ||
         g_move_count <= 0 || !g_prepare_attack_trampoline) return false;
 
     Fighter fighter = ResolveFighter(actor);
