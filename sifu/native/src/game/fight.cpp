@@ -99,10 +99,14 @@ using DirectorRegisterFn = void(__fastcall*)(ue::UObject* director,
                                              ue::UObject* target,
                                              std::uint8_t behavior,
                                              const ue::UObject* instigator);
+using DirectorRemoveForTargetFn = void(__fastcall*)(ue::UObject* director,
+                                                    const ue::UObject* target,
+                                                    ue::UObject* actor);
 using DirectorRedistributeFn = void(__fastcall*)(const ue::UObject* target,
                                                   bool immediate,
                                                   std::uint8_t reason);
 DirectorRegisterFn g_director_register = nullptr;
+DirectorRemoveForTargetFn g_director_remove = nullptr;
 DirectorRedistributeFn g_director_redistribute = nullptr;
 StaticClassFn g_director_class = nullptr;
 DWORD g_next_director_ms = 0;
@@ -589,6 +593,10 @@ void InitFight(std::uintptr_t base) {
         g_director_register = reinterpret_cast<DirectorRegisterFn>(
             base + offsets::AAIDirectorActor_RegisterOrRemoveForTarget);
     }
+    if (offsets::AAIDirectorActor_RemoveActorFromCombatRolesForTarget != 0) {
+        g_director_remove = reinterpret_cast<DirectorRemoveForTargetFn>(
+            base + offsets::AAIDirectorActor_RemoveActorFromCombatRolesForTarget);
+    }
     if (offsets::AAIDirectorActor_RequestCombatRoleRedistribution != 0) {
         g_director_redistribute = reinterpret_cast<DirectorRedistributeFn>(
             base + offsets::AAIDirectorActor_RequestCombatRoleRedistribution);
@@ -766,22 +774,52 @@ void MaintainDirectorTarget(ue::UObject* actor) {
     g_actors.num = 0;
     g_get_all_actors(world, g_fighting_character_class(), &g_actors);
     if (!g_actors.data || g_actors.num <= 0) return;
-    int registered = 0;
+
+    // Only register fighters near the companion. Registering every dormant
+    // AI in the LEVEL pulled other rooms into the encounter -- the arena
+    // never flagged as cleared and the exit door stayed locked.
+    ue::FVector anchor = {};
+    if (!ue::GetActorLocation(actor, &anchor)) return;
+    constexpr float kDirectorRadius = 3000.f; // 30m -- one encounter bubble
+
+    int registered = 0, released = 0;
     const int count = g_actors.num < 128 ? g_actors.num : 128;
     for (int i = 0; i < count; ++i) {
         ue::UObject* cand = static_cast<ue::UObject*>(g_actors.data[i]);
         if (!cand || cand == actor || !ue::IsValidObject(cand)) continue;
         if (!GetAIFightingComponent(cand)) continue; // AI combatants only
-        bool seen = false;
+        int seen_at = -1;
         for (int j = 0; j < g_registered_count; ++j) {
-            if (g_registered[j] == cand) { seen = true; break; }
+            if (g_registered[j] == cand) { seen_at = j; break; }
         }
-        if (seen) continue;
+        ue::FVector cpos = {};
+        bool in_range = false;
+        if (ue::GetActorLocation(cand, &cpos)) {
+            const float dx = cpos.X - anchor.X;
+            const float dy = cpos.Y - anchor.Y;
+            const float dz = cpos.Z - anchor.Z;
+            in_range = dx * dx + dy * dy + dz * dz <= kDirectorRadius * kDirectorRadius;
+        }
+        if (!in_range) {
+            // A stale registration from an earlier room keeps that room's
+            // encounter flagged active (locked door). Give it back.
+            if (seen_at >= 0 && g_director_remove) {
+                g_director_remove(g_director, actor, cand);
+                g_registered[seen_at] = g_registered[--g_registered_count];
+                ++released;
+            }
+            continue;
+        }
+        if (seen_at >= 0) continue;
         if (g_registered_count < kRegisteredCap) {
             g_registered[g_registered_count++] = cand;
         }
         g_director_register(g_director, actor, kBehaviorAlerted, cand);
         ++registered;
+    }
+    if (released > 0) {
+        if (g_director_redistribute) g_director_redistribute(actor, true, 2);
+        SC_LOG("fight: director released %d out-of-range candidates", released);
     }
     if (registered == 0) return;
     if (g_director_redistribute) g_director_redistribute(actor, true, 2);
