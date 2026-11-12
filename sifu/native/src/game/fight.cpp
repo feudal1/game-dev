@@ -422,12 +422,14 @@ extern "C" void* g_prepare_attack_trampoline = nullptr;
 // entry that lives on the action's SAME tree. The order pipeline stays
 // fully native, but the move that comes out is ours, not a clone.
 // Director-issued and other external orders reach the companion's attack
-// component with a game-built delayed action. Patching only the identity
-// triple left the action's animation payload untouched -- the swing still
-// played the order's own (often enemy-archetype) move: "好像有学怪的技能".
-// When a blob exists we now overwrite the WHOLE action with a repertoire
-// move's own captured action -- the order keeps its native cadence but the
-// content is always a player move. No blob yet -> identity patch fallback.
+// component with a game-built delayed action. We patch ONLY the identity
+// triple (tree/index/depth) toward a repertoire pick -- the action keeps
+// its own animation payload. The 17:29 build behaved this way and the
+// user rated it best: orders play their native moves (occasionally
+// enemy-flavoured) while the inject path replays true player blobs, so
+// the move pool stays varied. Overwriting the whole action with a blob
+// collapsed every order onto the single blob that cold-launches ("只会
+// 一招").
 void MutateCompanionAction(void* delayed_action) {
     auto* bytes = static_cast<std::uint8_t*>(delayed_action);
     auto* tree = *reinterpret_cast<ue::UObject**>(bytes + kOffsetTree);
@@ -451,8 +453,6 @@ void MutateCompanionAction(void* delayed_action) {
     }
     if (g_move_count <= 0) return;
 
-    int with_blob[kMaxMoves];
-    int nb = 0;
     int player_moves[kMaxMoves];
     int np = 0;
     int matches[kMaxMoves];
@@ -464,37 +464,26 @@ void MutateCompanionAction(void* delayed_action) {
             g_moves[i].tree_obj = ue::FindObjectByPath(wide);
         }
         if (g_move_fails[i] >= 2) continue;
-        if (g_move_from_player[i] && g_moves[i].tree_obj) {
-            player_moves[np++] = i;
-            if (g_moves[i].has_blob) with_blob[nb++] = i;
-        } else if (n < kMaxMoves && g_moves[i].tree_obj == tree) {
-            matches[n++] = i;
-        }
+        if (g_move_from_player[i] && g_moves[i].tree_obj) player_moves[np++] = i;
+        else if (n < kMaxMoves && g_moves[i].tree_obj == tree) matches[n++] = i;
     }
 
     int pick = -1;
-    bool whole_blob = false;
-    if (nb > 0) {
-        pick = with_blob[NextRand() % nb];
-        whole_blob = true;
-    } else if (np > 0) pick = player_moves[NextRand() % np];
+    if (np > 0) pick = player_moves[NextRand() % np];
     else if (n > 0) pick = matches[NextRand() % n]; // cold start: any swing
     if (pick < 0) return;
 
     const MoveEntry& m = g_moves[pick];
-    if (whole_blob) {
-        std::memcpy(bytes, m.blob, kDelayedActionSize);
-    } else {
-        if (m.tree_obj != tree) {
-            *reinterpret_cast<ue::UObject**>(bytes + kOffsetTree) = m.tree_obj;
-        }
-        *reinterpret_cast<std::int32_t*>(bytes + kOffsetIndex) = m.index;
-        *reinterpret_cast<std::int32_t*>(bytes + kOffsetDepth) = m.depth;
+    const bool cross_tree = (m.tree_obj != tree);
+    if (cross_tree) {
+        *reinterpret_cast<ue::UObject**>(bytes + kOffsetTree) = m.tree_obj;
     }
+    *reinterpret_cast<std::int32_t*>(bytes + kOffsetIndex) = m.index;
+    *reinterpret_cast<std::int32_t*>(bytes + kOffsetDepth) = m.depth;
     static unsigned long long mutated = 0;
     if (++mutated <= 12) {
-        SC_LOG("fight: companion order move -> %s index=0x%X depth=%d",
-               whole_blob ? "blob" : "patched", m.index, m.depth);
+        SC_LOG("fight: companion order move -> repertoire index=0x%X depth=%d%s",
+               m.index, m.depth, cross_tree ? " (player tree)" : "");
     }
 }
 
