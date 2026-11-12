@@ -102,12 +102,41 @@ bool MakeFName(const wchar_t* text, FName* out) {
     return true;
 }
 
+// Resolved UFunction cache keyed on (class, name): FindFunction walks the
+// class function list and MakeName hits the name pool on EVERY call, which
+// stutters when the drive loop makes several UFUNCTION calls per frame.
+struct FnCacheEntry {
+    wchar_t name[48];
+    const void* uclass;
+    UFunction* fn;
+};
+constexpr int kFnCacheCap = 48;
+FnCacheEntry g_fn_cache[kFnCacheCap] = {};
+int g_fn_cache_count = 0;
+
 bool CallFunction(UObject* object, const wchar_t* function_name, void* params) {
     if (!g_ready || !object) return false;
+
+    const void* uclass =
+        *reinterpret_cast<const void* const*>(
+            reinterpret_cast<const char*>(object) + 0x10);
+    for (int i = 0; i < g_fn_cache_count; ++i) {
+        if (g_fn_cache[i].uclass == uclass &&
+            lstrcmpW(g_fn_cache[i].name, function_name) == 0) {
+            g_process_event(object, g_fn_cache[i].fn, params);
+            return true;
+        }
+    }
 
     const FName name = MakeName(function_name);
     UFunction* function = g_find_function(object, name);
     if (!function) return false;
+    if (g_fn_cache_count < kFnCacheCap) {
+        lstrcpynW(g_fn_cache[g_fn_cache_count].name, function_name, 48);
+        g_fn_cache[g_fn_cache_count].uclass = uclass;
+        g_fn_cache[g_fn_cache_count].fn = function;
+        ++g_fn_cache_count;
+    }
 
     g_process_event(object, function, params);
     return true;

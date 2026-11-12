@@ -315,7 +315,8 @@ int BandForSpeed(float speed) {
 // the body is dragged toward the target by small per-frame teleports while the
 // movement component derives the speed band itself from the direct-move input.
 // This is what makes a pawn without a nav path follow at full speed.
-void DriveTo(ue::UObject* actor, const ue::FVector& target, const ue::FRotator& rotation) {
+void DriveTo(ue::UObject* actor, const ue::FVector& target, const ue::FRotator& rotation,
+             float snap_xy = 600.f) {
     ue::FVector current = {};
     if (!ue::GetActorLocation(actor, &current)) {
         TeleportActor(actor, target, rotation);
@@ -326,8 +327,10 @@ void DriveTo(ue::UObject* actor, const ue::FVector& target, const ue::FRotator& 
     const float dz = target.Z - current.Z;
     const float dist = sqrtf(dx * dx + dy * dy);
 
-    if (dist > 600.f || fabsf(dz) > 250.f) {
-        // Lost it (room transitions, falls): snap to target.
+    if (dist > snap_xy || fabsf(dz) > snap_xy * 0.4f) {
+        // Lost it (room transitions, falls): snap to target. Combat chases pass
+        // a snap_xy past the target-pick radius so closing on an enemy is
+        // always a run, never a blink.
         TeleportActor(actor, target, rotation);
         RequestDirectMove(actor, ue::FVector{}, false);
         WritePresentationVelocity(g_ptargets, ue::FVector{});
@@ -470,7 +473,10 @@ void Drive(ue::UObject* player) {
         return;
     }
 
-    DriveTo(g_companion, target, prot);
+    // Combat chase: targets are picked inside a 25m bubble, so raise the snap
+    // threshold past it -- the bodyguard visibly RUNS at the enemy instead of
+    // blinking to it at first contact.
+    DriveTo(g_companion, target, prot, fight_target ? 4000.f : 600.f);
 }
 
 void ApplyCommand(const bridge::Command& cmd, ue::UObject* player) {
@@ -566,6 +572,16 @@ void TickCompanion() {
             ue::GetCurrentLevelPath(level, sizeof(level));
             SC_LOG("companion: world changed -> %s (settle %llus)", level,
                    kSettleFrames / 60);
+            // The render thread crashed inside
+            // FSkeletalMeshSceneProxy::CreateBaseMeshBatch while gathering the
+            // planar-reflection view -- the mod/swapped meshes hit a null in
+            // that extra pass. Kill the pass outright; the visual loss is a
+            // mirror sheen, the win is no render crash.
+            static bool reflections_off = false;
+            if (!reflections_off && ue::ExecuteConsoleCommand("r.PlanarReflections 0", nullptr)) {
+                reflections_off = true;
+                SC_LOG("companion: planar reflections disabled (render crash guard)");
+            }
         }
     }
     if (!world || !ActorsReady()) return;
