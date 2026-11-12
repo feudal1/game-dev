@@ -1151,20 +1151,23 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
 }
 
 // Give the companion its own duel: flip the victim's attention to the
-// companion so it stops sharing the player's fight. The enemy's brain may
-// re-evaluate, so this is re-asserted at a slow cadence while it stays our
-// target. Safe to call every tick -- gated to 2.5s per enemy.
+// companion so it stops sharing the player's fight. The enemy's brain
+// re-evaluates on its own cadence, so this re-asserts the moment the aim
+// pointer drifts back to the player (400ms force floor, aim check is free).
 void EngageTargetFor(ue::UObject* actor, ue::UObject* enemy) {
     if (!actor || !enemy || !g_ai_fighting_class) return;
-    static ue::UObject* s_last = nullptr;
-    static DWORD s_last_ms = 0;
+    static DWORD s_last_force_ms = 0;
     const DWORD now = GetTickCount();
-    if (enemy == s_last && static_cast<LONG>(now - s_last_ms) < 2500) return;
+    // The enemy's brain re-flips its Enemy to the player within ~1s of a
+    // force, and Sifu resolves hits against that pointer -- every swing in
+    // the gap was aimed at the player, which is exactly "怪打不到它".
+    // ReadAIEnemy is a plain memory read, so check it every tick and only
+    // re-force on an actual flip; ForceEnemy gets a 400ms spam floor.
+    if (static_cast<LONG>(now - s_last_force_ms) < 400) return;
     ue::UObject* ai = GetAIFightingComponent(enemy);
     if (!ai) return;
-    s_last = enemy;
-    s_last_ms = now; // failure also rate-limits -- don't spam ProcessEvents
-    if (ReadAIEnemy(ai) == actor) return;
+    if (ReadAIEnemy(ai) == actor) return; // still aimed at the companion
+    s_last_force_ms = now;
     struct Empty {} none = {};
     ue::CallFunction(ai, L"ActivateEnemyDetectionTimer", &none);
     struct Params {
