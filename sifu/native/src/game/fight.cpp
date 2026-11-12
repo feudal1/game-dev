@@ -84,6 +84,11 @@ int g_template_source = 0;
 // A player capture is marked dirty and flushed to disk on the fight tick
 // cadence -- writing the file inside the attack hook would hitch every punch.
 bool g_move_dirty = false;
+// What the file on disk already holds -- recapturing the same move does not
+// rewrite it (attack spam used to flush + log every swing).
+std::int32_t g_persisted_index = -1;
+std::int32_t g_persisted_depth = -1;
+char g_persisted_tree[256] = {};
 
 // %LOCALAPPDATA%\Sifu\Saved\Logs always exists by the time the fight path runs
 // (log::Open made it at attach), so the save rides that folder.
@@ -133,6 +138,9 @@ void PersistMove() {
     DWORD written = 0;
     WriteFile(f, &rec, sizeof(rec), &written, nullptr);
     CloseHandle(f);
+    g_persisted_index = g_last_index;
+    g_persisted_depth = g_last_depth;
+    lstrcpynA(g_persisted_tree, g_last_tree_path, sizeof(g_persisted_tree));
 }
 
 bool g_load_attempted = false;
@@ -156,6 +164,9 @@ void TryLoadSavedMove() {
     g_last_depth = rec.depth;
     g_have_template = true;
     g_template_source = 3;
+    g_persisted_index = g_last_index;
+    g_persisted_depth = g_last_depth;
+    lstrcpynA(g_persisted_tree, g_last_tree_path, sizeof(g_persisted_tree));
     SC_LOG("fight: restored saved move index=0x%X depth=%d tree=%s",
            g_last_index, g_last_depth, g_last_tree_path);
 }
@@ -213,7 +224,11 @@ extern "C" void on_prepare_attack(void* self, const void* delayed_action) {
 
     if (from_player) {
         g_template_source = 2;
-        g_move_dirty = true; // flushed on the fight tick, not inside this hook
+        // Same move already on disk? Keep it -- dirty only on a real change.
+        if (g_last_index != g_persisted_index || g_last_depth != g_persisted_depth ||
+            lstrcmpA(g_last_tree_path, g_persisted_tree) != 0) {
+            g_move_dirty = true; // flushed on the fight tick, not inside this hook
+        }
         static unsigned long long count = 0;
         if (++count <= 8) {
             SC_LOG("fight: captured player move #%llu index=0x%X depth=%d tree=%s",
@@ -375,7 +390,10 @@ void TickFight() {
     if (g_move_dirty) {
         g_move_dirty = false;
         PersistMove();
-        SC_LOG("fight: move saved for next session");
+        static int saved_logs = 0;
+        if (++saved_logs <= 5) {
+            SC_LOG("fight: move saved for next session");
+        }
     }
 }
 
@@ -419,19 +437,49 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
 
     ue::UObject* best = nullptr;
     float best_d = max_dist;
+    int total = 0, same_faction = 0, dead = 0, pooled = 0, too_far = 0, rejected = 0;
     const int count = g_actors.num < 128 ? g_actors.num : 128;
     for (int i = 0; i < count; ++i) {
         ue::UObject* actor = static_cast<ue::UObject*>(g_actors.data[i]);
-        if (!IsValidEnemy(actor, ex_a, ex_b, player_faction)) continue;
+        if (!actor || actor == ex_a || actor == ex_b || !ue::IsValidObject(actor)) {
+            ++rejected;
+            continue;
+        }
+        ++total;
+        const int faction = GetFaction(actor);
+        if (player_faction >= 0 && faction >= 0 && faction == player_faction) {
+            ++same_faction;
+            continue;
+        }
+        Fighter fighter = ResolveFighter(actor);
+        if (fighter.health && (IsDead(fighter) || IsDown(fighter))) {
+            ++dead;
+            continue;
+        }
         ue::FVector pos = {};
         if (!ue::GetActorLocation(actor, &pos)) continue;
-        if (IsPooled(pos)) continue; // parked far away in the void
+        if (IsPooled(pos)) {
+            ++pooled; // parked far away in the void
+            continue;
+        }
         const float dx = pos.X - from.X;
         const float dy = pos.Y - from.Y;
         const float dist = sqrtf(dx * dx + dy * dy);
+        if (dist >= max_dist) {
+            ++too_far;
+            continue;
+        }
         if (dist < best_d) {
             best_d = dist;
             best = actor;
+        }
+    }
+    if (!best) {
+        static DWORD last_empty_log = 0;
+        if (now - last_empty_log > 10000) {
+            last_empty_log = now;
+            SC_LOG("fight: scan empty -- actors=%d samefaction=%d dead=%d pooled=%d far=%d rejected=%d playerfaction=%d",
+                   total, same_faction, dead, pooled, too_far, rejected, player_faction);
         }
     }
     g_cached_enemy = best;
