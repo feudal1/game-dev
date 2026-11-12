@@ -14,9 +14,16 @@ void InitFight(std::uintptr_t module_base);
 // pointers must never reach the combo selector again).
 void ResetFightForWorld();
 
-// True once the local player has thrown at least one attack this world; the
-// companion replays that move ("learn by watching Sifu").
+// True once a move template is available this world: the player's own last
+// swing, a move restored from the on-disk save (persists across sessions --
+// teaching once teaches forever), or a struct borrowed from any character
+// that attacked first. The save is lazily loaded on first call.
 bool FightReady();
+
+// Per-tick housekeeping: flushes a newly captured player move to
+// %LOCALAPPDATA%\Sifu\Saved\Logs\gamebuddy_move.bin so the body remembers the
+// move next session without being taught again.
+void TickFight();
 
 // Nearest live hostile FightingCharacter to `from`, excluding `ex_a`/`ex_b`
 // (player + companion) and same-faction allies. nullptr when none.

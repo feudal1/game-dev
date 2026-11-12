@@ -371,7 +371,7 @@ void TryAttack(ue::UObject* enemy) {
     if (!FightReady()) {
         if (!g_fight_warned) {
             g_fight_warned = true;
-            SC_LOG("fight: no captured move yet -- player throws one attack to teach");
+            SC_LOG("fight: no move known yet -- any character's first attack seeds one");
         }
         snprintf(g_last_action, sizeof(g_last_action), "need_move");
         return;
@@ -613,6 +613,7 @@ void TickCompanion() {
             snap.cx = cp.X; snap.cy = cp.Y; snap.cz = cp.Z;
         }
         if (g_fighter.health) snap.companion_health = GetHealth(g_fighter);
+        TickFight();
         Drive(player);
         // Invincibility flag + a periodic health top-up; cheap every ~0.5s.
         if (++g_maintain_phase >= 30) {

@@ -60,9 +60,9 @@ void WriteState() {
     int n = 0;
     n += snprintf(body + n, sizeof(body) - n, "{\"context\":{\"source\":\"sifu\",\"sifu_help\":"
                   "\"follow/stop/goto{x,y,z}/recall/spawn/despawn/attack or fight "
-                  "(combat mode: chases the nearest enemy and replays the player's last "
-                  "move -- the player must throw one attack first to teach it; mode "
-                  "shows fight, last_action shows need_move until taught)/watch or "
+                  "(combat mode: chases the nearest enemy and strikes it with a move it "
+                  "learned -- it remembers moves across sessions and can also borrow the "
+                  "first attack it sees, so no teaching is required)/watch or "
                   "spectate (bystander mode: shadows the player ~3.5m away and never "
                   "engages)/; companion is invincible and never harms the player\"");
     if (s.debug[0]) n += snprintf(body + n, sizeof(body) - n, ",\"debug\":%s", debug);
