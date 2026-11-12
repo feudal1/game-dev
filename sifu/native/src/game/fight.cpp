@@ -161,7 +161,7 @@ void TryLoadSavedMove() {
 }
 
 bool LooksLikeUObject(const void* object) {
-    if (!object) return false;
+    if (!object || !ue::RangeReadable(object, 8)) return false;
     const auto vtable = *reinterpret_cast<const std::uintptr_t*>(object);
     return vtable >= g_module_base && vtable - g_module_base <= 0x10000000u;
 }
@@ -186,11 +186,19 @@ extern "C" void* g_prepare_attack_trampoline = nullptr;
 
 extern "C" void on_prepare_attack(void* self, const void* delayed_action) {
     if (!delayed_action) return;
-    const bool from_player = (self == LocalPlayerAttackComponent());
+    ue::UObject* player_comp = LocalPlayerAttackComponent();
+    const bool from_player = (self == player_comp);
     // Non-player attacks still teach the body a real struct so it can fight
     // before ever seeing the player swing -- but they never displace a move
-    // the player or the save file already provided.
-    if (!from_player && g_template_source != 0) return;
+    // the player or the save file already provided. The same vtable check
+    // matters: PrepareToLaunchAttack is called on several component classes
+    // and only a true UAttackComponent carries this delayed-action layout;
+    // reading +0x48 as a tree pointer on the wrong struct is a wild pointer.
+    if (!from_player) {
+        if (g_template_source != 0 || !player_comp) return;
+        if (*reinterpret_cast<const std::uintptr_t*>(self) !=
+            *reinterpret_cast<const std::uintptr_t*>(player_comp)) return;
+    }
     if (!ue::RangeReadable(delayed_action, kDelayedActionSize)) return;
 
     const auto* bytes = static_cast<const std::uint8_t*>(delayed_action);
