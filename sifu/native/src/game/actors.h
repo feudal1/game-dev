@@ -52,6 +52,7 @@ void SetFaction(ue::UObject* actor, int faction);
 void SetInvincible(ue::UObject* actor, bool invincible);
 
 ue::UObject* GetDefaultCombo(const Fighter& fighter);
+bool SetDefaultCombo(const Fighter& fighter, ue::UObject* combo);
 
 bool StopBrain(ue::UObject* actor);
 

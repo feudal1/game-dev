@@ -422,9 +422,27 @@ extern "C" void* g_prepare_attack_trampoline = nullptr;
 // move's own captured action -- the order keeps its native cadence but the
 // content is always a player move. No blob yet -> identity patch fallback.
 void MutateCompanionAction(void* delayed_action) {
-    if (g_move_count <= 0) return;
     auto* bytes = static_cast<std::uint8_t*>(delayed_action);
     auto* tree = *reinterpret_cast<ue::UObject**>(bytes + kOffsetTree);
+    // The companion's combo tree is overridden to the player's (see
+    // SetCompanionActor): an order action already built on that tree IS a
+    // real player move the game picked itself -- let it ride, it is the
+    // variety the blob path cannot supply. Only rewrite when the action
+    // still came in on some other (enemy/archetype) tree.
+    const Fighter cf = {g_companion_actor, nullptr, g_companion_attack, nullptr};
+    ue::UObject* own_combo = GetDefaultCombo(cf);
+    if (own_combo && tree == own_combo) {
+        static unsigned long long native_moves = 0;
+        if (++native_moves <= 15) {
+            std::int32_t idx = 0, dep = 0;
+            std::memcpy(&idx, bytes + kOffsetIndex, 4);
+            std::memcpy(&dep, bytes + kOffsetDepth, 4);
+            SC_LOG("fight: native player-tree order move index=0x%X depth=%d",
+                   idx, dep);
+        }
+        return;
+    }
+    if (g_move_count <= 0) return;
 
     int with_blob[kMaxMoves];
     int nb = 0;
@@ -821,6 +839,27 @@ unsigned char __fastcall PlayOrderHook(void* self, unsigned int order_type,
                 auto** slot = reinterpret_cast<ue::UObject**>(g_order_scratch + off);
                 if (*slot == player) { *slot = g_companion_actor; ++swapped; }
             }
+            // No raw player pointer: the victim may ride as a TWeakObjectPtr
+            // {index, serial}. Find every int32 matching the player's
+            // internal index and log the offsets -- one of them is the baked
+            // victim; we patch it with the companion's live weak pair read
+            // straight out of the pinned attack-component slot.
+            const std::int32_t player_idx = InternalIndexOf(player);
+            const auto* raw = static_cast<const std::uint8_t*>(net_order_struct);
+            static unsigned long long probed = 0;
+            if (swapped == 0 && player_idx >= 0 && ++probed <= 8) {
+                char hits[192] = {};
+                int hn = 0;
+                for (std::size_t off = 0; off + 4 <= kOrderPayloadCopy; off += 4) {
+                    std::int32_t v = -1;
+                    std::memcpy(&v, raw + off, 4);
+                    if (v == player_idx && hn < 20) {
+                        hn += snprintf(hits + hn, sizeof(hits) - hn, "%zX,", off);
+                    }
+                }
+                SC_LOG("fight: order victim probe -- player idx=%d seen at [%s]",
+                       player_idx, hits);
+            }
             static unsigned long long retargeted = 0;
             if (++retargeted <= 15) {
                 SC_LOG("fight: enemy attack order victim player->companion "
@@ -1018,6 +1057,31 @@ bool FightReady() {
 void SetCompanionActor(ue::UObject* actor) {
     g_companion_actor = actor;
     g_companion_attack = actor ? ResolveFighter(actor).attack : nullptr;
+    // Variety at the root: give the companion's attack component the PLAYER's
+    // combo tree. Orders then build native delayed actions out of the
+    // player's own move set -- the full repertoire, correct damage faction,
+    // no blobs required. Without this the order pipeline kept serving
+    // archetype tables and we had to overwrite each action with a captured
+    // blob, which could only replay moves the player threw THIS session
+    // ("只会出一招" whenever the blob set was one move deep).
+    ue::UObject* player = g_player_actor ? g_player_actor : LocalPlayer();
+    if (g_companion_attack && player) {
+        const Fighter pf = ResolveFighter(player);
+        const Fighter cf = ResolveFighter(actor);
+        ue::UObject* player_combo = pf.attack ? GetDefaultCombo(pf) : nullptr;
+        if (player_combo && cf.attack) {
+            ue::UObject* cur = GetDefaultCombo(cf);
+            if (cur != player_combo && SetDefaultCombo(cf, player_combo)) {
+                char old_path[256] = {}, new_path[256] = {};
+                if (cur) ue::GetObjectPathName(cur, old_path, sizeof(old_path));
+                ue::GetObjectPathName(player_combo, new_path, sizeof(new_path));
+                SC_LOG("fight: companion combo tree %s -> %s",
+                       old_path[0] ? old_path : "(null)", new_path);
+            } else if (cur == player_combo) {
+                SC_LOG("fight: companion combo tree already matches player");
+            }
+        }
+    }
 }
 
 // SifuCoop's puppet trick: fetch the clone's TargetableActorComponent and

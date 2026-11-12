@@ -257,6 +257,13 @@ ue::UObject* GetDefaultCombo(const Fighter& fighter) {
     return slot ? *slot : nullptr;
 }
 
+bool SetDefaultCombo(const Fighter& fighter, ue::UObject* combo) {
+    ue::UObject** slot = ObjectAt(fighter.attack, offsets::M_UAttackComponent_DefaultCombo);
+    if (!slot || !combo) return false;
+    *slot = combo;
+    return true;
+}
+
 bool StopBrain(ue::UObject* actor) {
     if (!actor || !g_brain_class) return false;
 
