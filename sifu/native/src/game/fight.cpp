@@ -76,15 +76,20 @@ constexpr int kOffsetTree = 0x48;
 constexpr int kOffsetIndex = 0x50;
 constexpr std::size_t kDelayedActionSize = 192;
 
+// The delayed action is rebuilt per swing: tree/index/depth come from the
+// move identity below, the surrounding bytes from a template captured THIS
+// session. A blob persisted across processes carries dead pointers into a
+// previous run (sanitized or not, the engine validates more than 3 fields),
+// so the save file only stores the identity -- never the raw struct.
 std::uint8_t g_attack_template[kDelayedActionSize] = {};
-bool g_have_template = false;
-std::int32_t g_last_index = 0;
-std::int32_t g_last_depth = 0;
-char g_last_tree_path[256] = {};
+bool g_have_template = false; // set only by an in-session capture
+std::int32_t g_move_index = -1; // the attack to replay (-1 = nothing known)
+std::int32_t g_move_depth = 0;
+char g_move_tree[256] = {};
 
-// Where the current template came from: 0 = none, 1 = borrowed from another
-// character (a real struct, replayable, keeps the companion fighting before
-// the player ever swings), 2 = the local player, 3 = restored from disk.
+// Who supplied the current session template bytes: 0 = none, 1 = borrowed
+// from another character, 2 = the local player. The move identity itself
+// may come from the save file independent of these bytes.
 int g_template_source = 0;
 // A player capture is marked dirty and flushed to disk on the fight tick
 // cadence -- writing the file inside the attack hook would hitch every punch.
@@ -112,20 +117,8 @@ struct SavedMove {
     char tree_path[256];
     std::int32_t index;
     std::int32_t depth;
-    std::uint8_t blob[kDelayedActionSize];
+    std::uint8_t blob[kDelayedActionSize]; // legacy field -- ignored on load
 };
-
-// A blob persisted last session carries raw pointers into a dead process.
-// Anything pointer-shaped gets zeroed; depth/tree/index are restored from
-// metadata at replay time anyway, so only the scalar body survives.
-void SanitizeLoadedTemplate(std::uint8_t* blob) {
-    for (std::size_t off = 0; off + 8 <= kDelayedActionSize; off += 8) {
-        if (off == kOffsetDepth || off == kOffsetTree || off == kOffsetIndex) continue;
-        const auto v = *reinterpret_cast<const std::uintptr_t*>(blob + off);
-        if (v < 0x10000ull || v >= 0x800000000000ull) continue;
-        std::memset(blob + off, 0, 8);
-    }
-}
 
 void PersistMove() {
     char path[MAX_PATH] = {};
@@ -133,22 +126,24 @@ void PersistMove() {
     SavedMove rec = {};
     rec.magic = kMoveMagic;
     rec.version = 1;
-    lstrcpynA(rec.tree_path, g_last_tree_path, sizeof(rec.tree_path));
-    rec.index = g_last_index;
-    rec.depth = g_last_depth;
-    std::memcpy(rec.blob, g_attack_template, kDelayedActionSize);
+    lstrcpynA(rec.tree_path, g_move_tree, sizeof(rec.tree_path));
+    rec.index = g_move_index;
+    rec.depth = g_move_depth;
     HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
     DWORD written = 0;
     WriteFile(f, &rec, sizeof(rec), &written, nullptr);
     CloseHandle(f);
-    g_persisted_index = g_last_index;
-    g_persisted_depth = g_last_depth;
-    lstrcpynA(g_persisted_tree, g_last_tree_path, sizeof(g_persisted_tree));
+    g_persisted_index = g_move_index;
+    g_persisted_depth = g_move_depth;
+    lstrcpynA(g_persisted_tree, g_move_tree, sizeof(g_persisted_tree));
 }
 
 bool g_load_attempted = false;
+// Restores the move IDENTITY only. The raw delayed-action blob in the file
+// is process-dead data; a session-fresh struct is captured on the next
+// observed attack (borrowed or the player's) and the saved identity rides it.
 void TryLoadSavedMove() {
     if (g_load_attempted) return;
     g_load_attempted = true;
@@ -162,18 +157,15 @@ void TryLoadSavedMove() {
     ReadFile(f, &rec, sizeof(rec), &got, nullptr);
     CloseHandle(f);
     if (got != sizeof(rec) || rec.magic != kMoveMagic || !rec.tree_path[0]) return;
-    SanitizeLoadedTemplate(rec.blob);
-    std::memcpy(g_attack_template, rec.blob, kDelayedActionSize);
-    lstrcpynA(g_last_tree_path, rec.tree_path, sizeof(g_last_tree_path));
-    g_last_index = rec.index;
-    g_last_depth = rec.depth;
-    g_have_template = true;
-    g_template_source = 3;
-    g_persisted_index = g_last_index;
-    g_persisted_depth = g_last_depth;
-    lstrcpynA(g_persisted_tree, g_last_tree_path, sizeof(g_persisted_tree));
-    SC_LOG("fight: restored saved move index=0x%X depth=%d tree=%s",
-           g_last_index, g_last_depth, g_last_tree_path);
+    lstrcpynA(g_move_tree, rec.tree_path, sizeof(g_move_tree));
+    g_move_index = rec.index;
+    g_move_depth = rec.depth;
+    g_persisted_index = g_move_index;
+    g_persisted_depth = g_move_depth;
+    lstrcpynA(g_persisted_tree, g_move_tree, sizeof(g_persisted_tree));
+    SC_LOG("fight: restored saved move index=0x%X depth=%d tree=%s "
+           "(arms on the next captured attack)",
+           g_move_index, g_move_depth, g_move_tree);
 }
 
 bool LooksLikeUObject(const void* object) {
@@ -204,14 +196,14 @@ extern "C" void on_prepare_attack(void* self, const void* delayed_action) {
     if (!delayed_action) return;
     ue::UObject* player_comp = LocalPlayerAttackComponent();
     const bool from_player = (self == player_comp);
-    // Non-player attacks still teach the body a real struct so it can fight
-    // before ever seeing the player swing -- but they never displace a move
-    // the player or the save file already provided. The same vtable check
-    // matters: PrepareToLaunchAttack is called on several component classes
-    // and only a true UAttackComponent carries this delayed-action layout;
-    // reading +0x48 as a tree pointer on the wrong struct is a wild pointer.
+    // Non-player captures exist to supply session-fresh delayed-action
+    // bytes. They fill in whenever the template is empty -- including under
+    // a restored move identity, whose bytes would otherwise never arrive.
+    // The vtable check matters: PrepareToLaunchAttack is called on several
+    // component classes and only a true UAttackComponent carries this
+    // layout; reading +0x48 as a tree pointer elsewhere is a wild pointer.
     if (!from_player) {
-        if (g_template_source != 0 || !player_comp) return;
+        if (g_have_template || !player_comp) return;
         if (*reinterpret_cast<const std::uintptr_t*>(self) !=
             *reinterpret_cast<const std::uintptr_t*>(player_comp)) return;
     }
@@ -222,27 +214,35 @@ extern "C" void on_prepare_attack(void* self, const void* delayed_action) {
     if (!LooksLikeUObject(tree)) return;
 
     std::memcpy(g_attack_template, bytes, kDelayedActionSize);
-    g_last_index = *reinterpret_cast<const std::int32_t*>(bytes + kOffsetIndex);
-    g_last_depth = *reinterpret_cast<const std::int32_t*>(bytes + kOffsetDepth);
-    ue::GetObjectPathName(tree, g_last_tree_path, sizeof(g_last_tree_path));
     g_have_template = true;
 
     if (from_player) {
         g_template_source = 2;
+        g_move_index = *reinterpret_cast<const std::int32_t*>(bytes + kOffsetIndex);
+        g_move_depth = *reinterpret_cast<const std::int32_t*>(bytes + kOffsetDepth);
+        ue::GetObjectPathName(tree, g_move_tree, sizeof(g_move_tree));
         // Same move already on disk? Keep it -- dirty only on a real change.
-        if (g_last_index != g_persisted_index || g_last_depth != g_persisted_depth ||
-            lstrcmpA(g_last_tree_path, g_persisted_tree) != 0) {
+        if (g_move_index != g_persisted_index || g_move_depth != g_persisted_depth ||
+            lstrcmpA(g_move_tree, g_persisted_tree) != 0) {
             g_move_dirty = true; // flushed on the fight tick, not inside this hook
         }
         static unsigned long long count = 0;
         if (++count <= 8) {
             SC_LOG("fight: captured player move #%llu index=0x%X depth=%d tree=%s",
-                   count, g_last_index, g_last_depth, g_last_tree_path);
+                   count, g_move_index, g_move_depth, g_move_tree);
         }
     } else {
         g_template_source = 1;
-        SC_LOG("fight: borrowed move index=0x%X depth=%d tree=%s (player hasn't swung)",
-               g_last_index, g_last_depth, g_last_tree_path);
+        if (g_move_index < 0) {
+            g_move_index = *reinterpret_cast<const std::int32_t*>(bytes + kOffsetIndex);
+            g_move_depth = *reinterpret_cast<const std::int32_t*>(bytes + kOffsetDepth);
+            ue::GetObjectPathName(tree, g_move_tree, sizeof(g_move_tree));
+            SC_LOG("fight: borrowed move index=0x%X depth=%d tree=%s",
+                   g_move_index, g_move_depth, g_move_tree);
+        } else {
+            SC_LOG("fight: session template armed for saved move index=0x%X",
+                   g_move_index);
+        }
     }
 }
 
@@ -273,6 +273,23 @@ GeNextAttackIDFn g_original_next_attack_id = nullptr;
 
 using SetNextAttackTargetFn = void(__fastcall*)(void* attack_component, void* target);
 SetNextAttackTargetFn g_original_set_next_attack_target = nullptr;
+
+// UAttackComponent::LaunchAttack fires when a prepared attack actually
+// starts on a body -- watching it for the companion's component separates
+// "prepare rejected" from "launched but invisible".
+using LaunchAttackFn = void(__fastcall*)(void* self, const void* order_ref,
+                                         unsigned int quadrant, unsigned int flag);
+LaunchAttackFn g_original_launch_attack = nullptr;
+void* g_diag_attack_comp = nullptr;
+
+void __fastcall LaunchAttackHook(void* self, const void* order_ref,
+                                 unsigned int quadrant, unsigned int flag) {
+    if (self && self == g_diag_attack_comp) {
+        SC_LOG("fight: attack LAUNCHED on companion (quadrant=%u flag=%u)",
+               quadrant & 0xFF, flag & 0xFF);
+    }
+    g_original_launch_attack(self, order_ref, quadrant, flag);
+}
 
 using PrepareAttackFn = unsigned char(__fastcall*)(void* self, const void* delayed_action);
 
@@ -366,6 +383,17 @@ void InitFight(std::uintptr_t base) {
         SC_LOG("fight: attack target hook FAILED -- attacks keep component lock");
     }
 
+    // Diagnostic only -- attacks still work if this hook fails to land.
+    auto* launch = reinterpret_cast<void*>(base + offsets::UAttackComponent_LaunchAttack);
+    if (offsets::UAttackComponent_LaunchAttack != 0 &&
+        MH_CreateHook(launch, reinterpret_cast<void*>(&LaunchAttackHook),
+                      reinterpret_cast<void**>(&g_original_launch_attack)) == MH_OK &&
+        MH_EnableHook(launch) == MH_OK) {
+        SC_LOG("fight: LaunchAttack watch hook ACTIVE at %p", launch);
+    } else {
+        SC_LOG("fight: LaunchAttack watch hook unavailable -- no launch telemetry");
+    }
+
     if (!hooks_ok) {
         SC_LOG("fight: incomplete -- companion will chase but not strike");
     }
@@ -373,11 +401,14 @@ void InitFight(std::uintptr_t base) {
 
 void ResetFightForWorld() {
     g_have_template = false;
-    g_last_tree_path[0] = 0;
+    g_move_index = -1;
+    g_move_depth = 0;
+    g_move_tree[0] = 0;
     g_forced_character = nullptr;
     g_forced_attack_id = -1;
     g_inject_component = nullptr;
     g_inject_target = nullptr;
+    g_diag_attack_comp = nullptr;
     if (g_move_dirty) {
         g_move_dirty = false;
         PersistMove();
@@ -390,8 +421,8 @@ void ResetFightForWorld() {
 }
 
 bool FightReady() {
-    if (!g_have_template) TryLoadSavedMove();
-    return g_have_template;
+    if (g_move_index < 0) TryLoadSavedMove();
+    return g_have_template && g_move_index >= 0;
 }
 
 // Cheap per-tick hook from the companion drive loop: flush a captured player
@@ -519,9 +550,9 @@ bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
     // The tree the move was captured on owns the attack index; resolving it
     // by path first keeps borrowed (non-player-tree) templates replayable.
     ue::UObject* tree = nullptr;
-    if (g_last_tree_path[0]) {
+    if (g_move_tree[0]) {
         wchar_t wide_path[256] = {};
-        MultiByteToWideChar(CP_UTF8, 0, g_last_tree_path, -1, wide_path, 256);
+        MultiByteToWideChar(CP_UTF8, 0, g_move_tree, -1, wide_path, 256);
         tree = ue::FindObjectByPath(wide_path);
     }
     if (!tree) tree = GetDefaultCombo(fighter);
@@ -530,21 +561,32 @@ bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
     alignas(16) std::uint8_t rebuilt[kDelayedActionSize];
     std::memcpy(rebuilt, g_attack_template, kDelayedActionSize);
     *reinterpret_cast<ue::UObject**>(rebuilt + kOffsetTree) = tree;
-    *reinterpret_cast<std::int32_t*>(rebuilt + kOffsetIndex) = g_last_index;
-    *reinterpret_cast<std::int32_t*>(rebuilt + kOffsetDepth) = g_last_depth;
+    *reinterpret_cast<std::int32_t*>(rebuilt + kOffsetIndex) = g_move_index;
+    *reinterpret_cast<std::int32_t*>(rebuilt + kOffsetDepth) = g_move_depth;
 
     g_forced_character = actor;
-    g_forced_attack_id = g_last_index;
+    g_forced_attack_id = g_move_index;
     g_inject_component = fighter.attack;
     g_inject_target = target;
+    g_diag_attack_comp = fighter.attack;
 
     auto prepare = reinterpret_cast<PrepareAttackFn>(g_prepare_attack_trampoline);
-    prepare(fighter.attack, rebuilt);
+    const unsigned char ok = prepare(fighter.attack, rebuilt);
 
     g_forced_character = nullptr;
     g_forced_attack_id = -1;
     g_inject_component = nullptr;
     g_inject_target = nullptr;
+
+    if (!ok) {
+        static unsigned long long rejected = 0;
+        if (++rejected <= 10) {
+            SC_LOG("fight: prepare REJECTED #%llu (comp=%p index=0x%X depth=%d)",
+                   rejected, static_cast<void*>(fighter.attack), g_move_index,
+                   g_move_depth);
+        }
+        return false;
+    }
     return true;
 }
 
