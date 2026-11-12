@@ -58,6 +58,11 @@ void MaintainDirectorTarget(ue::UObject* actor);
 // Replay the captured player attack on `actor`, retargeted at `target`.
 bool CompanionAttack(ue::UObject* actor, ue::UObject* target);
 
+// Borrow `enemy`'s AI attack handler to build a real delayed action and
+// launch it on `actor`'s attack component -- the native attack path, no
+// captured template required.
+bool CompanionAttackNative(ue::UObject* actor, ue::UObject* enemy);
+
 // Counter window: open for ~900ms after a hit/defense order lands on the
 // companion or its duel partner throws an attack -- the next swing may
 // bypass the regular cadence so it visibly answers being attacked.

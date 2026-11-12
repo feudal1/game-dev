@@ -62,7 +62,6 @@ ue::UObject* g_anim_inst = nullptr; // cached at spawn -- 2 ProcessEvents/frame 
 int g_maintain_phase = 0;
 int g_respawn_frames = 0;
 DWORD g_next_attack_ms = 0;
-bool g_fight_warned = false;
 char g_debug[128] = "";
 char g_last_action[128] = "";
 
@@ -381,21 +380,15 @@ void DriveTo(ue::UObject* actor, const ue::FVector& target, const ue::FRotator& 
 void TryAttack(ue::UObject* enemy) {
     const DWORD now = GetTickCount();
     if (now < g_next_attack_ms && !CounterWindow()) return;
-    if (!InjectReady()) {
-        // Do NOT consume the swing window here -- the PlayOrder mirror in
-        // fight.cpp fires real enemy orders before any template exists.
-        if (!g_fight_warned) {
-            g_fight_warned = true;
-            SC_LOG("fight: injected path unarmed -- enemy orders + director carry combat");
-        }
-        snprintf(g_last_action, sizeof(g_last_action), "need_move");
-        return;
-    }
-    g_fight_warned = false;
     // Vary the cadence -- a metronome swing looks like it is shadowing the
     // player's own attack rhythm even when it is not.
     g_next_attack_ms = now + 1100 + (GetTickCount() % 700);
-    if (CompanionAttack(g_companion, enemy)) {
+    // Native AI path first: the duel partner's own attack handler builds and
+    // launches a real swing on the companion -- it works from the first
+    // second of the fight, no captured template needed. The injected replay
+    // (needs the player's first punch) stays as the fallback.
+    if (CompanionAttackNative(g_companion, enemy) ||
+        CompanionAttack(g_companion, enemy)) {
         NoteSwing();
         snprintf(g_last_action, sizeof(g_last_action), "attack");
         static unsigned long long swings = 0;

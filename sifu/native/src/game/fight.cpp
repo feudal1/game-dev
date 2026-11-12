@@ -588,6 +588,22 @@ using PlayOrderFn = unsigned char(__fastcall*)(void* self, unsigned int order_ty
                                                const void* play_order_infos);
 PlayOrderFn g_original_play_order = nullptr;
 
+// Native AI attack path (SifuCoop's ApplyEnemyAttack): the enemy's own
+// FAIAttackHandler builds a real delayed action, and UAttackBTTask::
+// LaunchAttack executes it on whatever character/attack component it is
+// given -- the order object it creates is freshly built for that character,
+// so nothing is shared with the enemy the way the order mirror was. Needs
+// no captured template at all.
+using LaunchAIAttackFn = unsigned char(__fastcall*)(void* character,
+                                                    void* attack_component,
+                                                    void* blackboard,
+                                                    void* ai_fighting_component);
+using GetAttackHandlerFn = void*(__fastcall*)(void* ai_fighting_component);
+using PrepareNextAIAttackFn = unsigned char(__fastcall*)(void* attack_handler);
+LaunchAIAttackFn g_launch_ai_attack = nullptr;
+GetAttackHandlerFn g_get_attack_handler = nullptr;
+PrepareNextAIAttackFn g_prepare_next_ai_attack = nullptr;
+
 ue::UObject* LocalPlayer() {
     // The companion drive loop pushes the pawn every tick via SetPlayerActor,
     // so this hot order path never re-queries the world. Lazy fallback covers
@@ -679,6 +695,18 @@ void InitFight(std::uintptr_t base) {
     if (offsets::AAIDirectorActor_StaticClass != 0) {
         g_director_class = reinterpret_cast<StaticClassFn>(
             base + offsets::AAIDirectorActor_StaticClass);
+    }
+    if (offsets::UAttackBTTask_LaunchAttack != 0) {
+        g_launch_ai_attack = reinterpret_cast<LaunchAIAttackFn>(
+            base + offsets::UAttackBTTask_LaunchAttack);
+    }
+    if (offsets::UAIFightingComponent_GetAttackHandler != 0) {
+        g_get_attack_handler = reinterpret_cast<GetAttackHandlerFn>(
+            base + offsets::UAIFightingComponent_GetAttackHandler);
+    }
+    if (offsets::FAIAttackHandler_PrepareNextAttack != 0) {
+        g_prepare_next_ai_attack = reinterpret_cast<PrepareNextAIAttackFn>(
+            base + offsets::FAIAttackHandler_PrepareNextAttack);
     }
     SC_LOG("fight: enemy roster %s (targetable %s, ai-fighting %s, director %s)",
            g_get_all_actors && g_fighting_character_class ? "available"
@@ -857,7 +885,8 @@ void MaintainDirectorTarget(ue::UObject* actor) {
     // this pass needs no GetComponentByClass sweep of its own.
     ue::FVector anchor = {};
     if (!ue::GetActorLocation(actor, &anchor)) return;
-    constexpr float kDirectorRadius = 3000.f; // 30m -- one encounter bubble
+    constexpr float kDirectorRadius = 2000.f; // 20m -- same floor, one room
+    constexpr float kDirectorDZ = 400.f;      // different floors never count
 
     int registered = 0, released = 0;
     for (int i = 0; i < g_hostile_count; ++i) {
@@ -872,8 +901,12 @@ void MaintainDirectorTarget(ue::UObject* actor) {
         if (ue::GetActorLocation(cand, &cpos)) {
             const float dx = cpos.X - anchor.X;
             const float dy = cpos.Y - anchor.Y;
-            const float dz = cpos.Z - anchor.Z;
-            in_range = dx * dx + dy * dy + dz * dz <= kDirectorRadius * kDirectorRadius;
+            const float dz = fabsf(cpos.Z - anchor.Z);
+            // XY bubble + floor gate: a squared 3D range used to register
+            // enemies one floor up/down, which is how foreign encounters
+            // stayed flagged and the door stayed locked.
+            in_range = dx * dx + dy * dy <= kDirectorRadius * kDirectorRadius &&
+                       dz <= kDirectorDZ;
         }
         if (!in_range) {
             // A stale registration from an earlier room keeps that room's
@@ -1011,6 +1044,10 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
             ++pooled; // parked far away in the void
             continue;
         }
+        // Different floor (or past a gate the bodyguard cannot open): chasing
+        // it presses into walls and -- worse -- keeps a foreign encounter
+        // flagged active, which is what locked the exit door.
+        if (fabsf(pos.Z - from.Z) > 450.f) continue;
         const float dx = pos.X - from.X;
         const float dy = pos.Y - from.Y;
         const float dist = sqrtf(dx * dx + dy * dy);
@@ -1180,6 +1217,55 @@ bool CompanionAttack(ue::UObject* actor, ue::UObject* target) {
                "presets viable without a captured template", pick.index);
     }
     return true;
+}
+
+// Borrow the duel partner's AI attack handler: it picks + builds a real
+// delayed action (its own archetype -- built-in variety), then the BT task
+// launches it on the COMPANION's character/attack component so the order
+// object is built fresh for the companion. The prepare hook still mutates
+// the move toward a repertoire pick on the same tree when one exists.
+bool CompanionAttackNative(ue::UObject* actor, ue::UObject* enemy) {
+    if (!actor || !enemy || !g_launch_ai_attack || !g_get_attack_handler ||
+        !g_prepare_next_ai_attack) {
+        return false;
+    }
+    Fighter fighter = ResolveFighter(actor);
+    if (!fighter.attack) return false;
+    ue::UObject* ai = GetAIFightingComponent(enemy);
+    if (!ai) return false;
+    void* handler = g_get_attack_handler(ai);
+    if (!handler) return false;
+
+    g_inject_component = fighter.attack;
+    g_inject_target = enemy; // SetNextAttackTarget hook keeps aim on our duel
+    g_diag_attack_comp = fighter.attack;
+    g_inject_until_ms = GetTickCount() + 800;
+
+    const unsigned char prepared = g_prepare_next_ai_attack(handler);
+    unsigned char ok = 0;
+    if (prepared) {
+        ok = g_launch_ai_attack(actor, fighter.attack, nullptr, ai);
+    }
+
+    g_inject_component = nullptr;
+    g_inject_target = nullptr;
+
+    if (ok) {
+        g_last_swing_ms = GetTickCount();
+        g_counter_until_ms = 0;
+        static unsigned long long swings = 0;
+        if (++swings <= 12) {
+            SC_LOG("fight: native AI-attack launched on companion (handler=%p)",
+                   handler);
+        }
+    } else {
+        static unsigned long long failed = 0;
+        if (++failed <= 12) {
+            SC_LOG("fight: native AI-attack failed (prepared=%u handler=%p)",
+                   prepared, handler);
+        }
+    }
+    return ok != 0;
 }
 
 bool CounterWindow() {
