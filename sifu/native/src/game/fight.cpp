@@ -55,6 +55,12 @@ using StaticClassFn = void*(__fastcall*)();
 GetAllActorsFn g_get_all_actors = nullptr;
 StaticClassFn g_fighting_character_class = nullptr;
 TArrayRaw g_actors;
+// GetAllActorsOfClass walks the whole actor set and allocates, and re-filtering
+// the roster costs one K2_GetActorLocation (ProcessEvent) per actor -- doing
+// either every tick stutters. Rescan at most every 400ms; between scans the
+// chosen target is revalidated through direct function pointers only.
+DWORD g_next_roster_ms = 0;
+ue::UObject* g_cached_enemy = nullptr;
 
 // ---------------------------------------------------------------------------
 // Attack template capture (same layout orders.cpp uses: depth 0x40, tree 0x48,
@@ -244,32 +250,57 @@ void ResetFightForWorld() {
     g_forced_attack_id = -1;
     g_inject_component = nullptr;
     g_inject_target = nullptr;
+    g_next_roster_ms = 0;
+    g_actors = {};
+    g_cached_enemy = nullptr;
 }
 
 bool FightReady() { return g_have_template; }
 
+// Cheap revalidation: direct function pointers only, no ProcessEvent calls,
+// so it is safe to run on the cached target every tick.
+bool IsValidEnemy(ue::UObject* actor, ue::UObject* ex_a, ue::UObject* ex_b,
+                  int player_faction) {
+    if (!actor || actor == ex_a || actor == ex_b) return false;
+    if (!ue::IsValidObject(actor)) return false;
+    const int faction = GetFaction(actor);
+    if (player_faction >= 0 && faction >= 0 && faction == player_faction) return false;
+    Fighter fighter = ResolveFighter(actor);
+    if (fighter.health && (IsDead(fighter) || IsDown(fighter))) return false;
+    return true;
+}
+
 ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
                               ue::UObject* ex_b, float max_dist) {
     if (!g_get_all_actors || !g_fighting_character_class) return nullptr;
+
+    const int player_faction = ex_a ? GetFaction(ex_a) : -1;
+    const DWORD now = GetTickCount();
+
+    // Fresh enough: ride the cached target while it still validates. A null
+    // cache in the window means the last scan found nobody -- returning here
+    // is what keeps enemy-free areas (the hideout) from rescanning per tick.
+    if (now < g_next_roster_ms) {
+        if (g_cached_enemy && IsValidEnemy(g_cached_enemy, ex_a, ex_b, player_faction)) {
+            return g_cached_enemy;
+        }
+        g_cached_enemy = nullptr;
+        return nullptr;
+    }
+
     ue::UObject* world = ue::GetWorld();
     if (!world) return nullptr;
-
+    g_next_roster_ms = now + 400;
+    g_actors.num = 0; // engine appends; resetting reuses the buffer
     g_get_all_actors(world, g_fighting_character_class(), &g_actors);
     if (!g_actors.data || g_actors.num <= 0) return nullptr;
 
-    const int player_faction = ex_a ? GetFaction(ex_a) : -1;
     ue::UObject* best = nullptr;
     float best_d = max_dist;
     const int count = g_actors.num < 128 ? g_actors.num : 128;
     for (int i = 0; i < count; ++i) {
         ue::UObject* actor = static_cast<ue::UObject*>(g_actors.data[i]);
-        if (!actor || actor == ex_a || actor == ex_b) continue;
-        if (!ue::IsValidObject(actor)) continue;
-        // Same faction as the player = ally body; never a valid target.
-        const int faction = GetFaction(actor);
-        if (player_faction >= 0 && faction >= 0 && faction == player_faction) continue;
-        Fighter fighter = ResolveFighter(actor);
-        if (fighter.health && (IsDead(fighter) || IsDown(fighter))) continue;
+        if (!IsValidEnemy(actor, ex_a, ex_b, player_faction)) continue;
         ue::FVector pos = {};
         if (!ue::GetActorLocation(actor, &pos)) continue;
         if (IsPooled(pos)) continue; // parked far away in the void
@@ -281,6 +312,7 @@ ue::UObject* PickNearestEnemy(const ue::FVector& from, ue::UObject* ex_a,
             best = actor;
         }
     }
+    g_cached_enemy = best;
     return best;
 }
 
