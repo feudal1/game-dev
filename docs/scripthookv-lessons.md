@@ -212,3 +212,10 @@ SDK、官方运行包、第三方头文件下载缓存放 ignored vendor，编�
   - 构建脚本存档：`E:\edge下载\ricebuddy_repack\build_socialite.py`（pymateria 只用于建 plaintext RPF，最终加密靠 gtautil）。
 - **验收**：2026-11-07 用户确认 F10 生成的同伴外观已换成 Ambient Female Ped 模型——AI 同伴首次成功整模替换。游戏能进、同伴正常生成跟随。
 - 遗留：mod 的 props（`a_f_y_socialite_01_p.ydd/.ytd`，眼镜等配件）未装；如需配件再单独处理。socialite 这个包名只是容器名，实际覆盖的是 hipster_02。
+
+## 2026-11-15：瞬移收紧为两种，其余只能开车/步行
+
+- recall/teleport（别名等价）不再无条件瞬移：玩家在行驶的车里（速度≥1m/s）→ SET_PED_INTO_VEHICLE 坐进空副驾/后座，车满则她自己找 45 米内空驾驶位的车开过来追；玩家徒步且相距≥60米→落在身边；玩家车停着或相距<60米→不能瞬移（停车且≥60米她自己开车来、<60米走过来跟随）。已坐在玩家车内→already aboard；人物缺失仍 spawnCompanion 生成。
+- 掉队追赶 warpIntoMovingVehicle → catchUpToPlayerVehicle：玩家车动着且她被甩在徒步 >10m 外→瞬移进空座（原有行为）；新增满座且 >30m → 她自己找车开追（仅 follow 模式、20 秒去抖）。
+- drivableVehicleFor 搜索中心从玩家改为同伴（她要能够得着那辆车），半径仍 45 米。
+- aiped 提示词、recall_help、README、architecture 同步新规则；测试覆盖行驶中上车/停车开车/徒步远瞬移近跟随/满座开车追/去抖回归；尚未游戏内验收。

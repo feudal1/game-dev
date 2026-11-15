@@ -41,6 +41,7 @@ static Vector3 driveDest{};
 static Vehicle driveVehicle = 0;
 static bool driveToPlayer = false; // drive "to":"player" tracks the live player position
 static ULONGLONG driveUntil = 0, driveEnterAt = 0, driveTaskAt = 0, driveLeaveAt = 0;
+static ULONGLONG lastAutoChaseAt = 0;    // debounce for the follow-mode car chase
 static bool enabled = true;
 static bool cutscenePaused = false;
 static ULONGLONG climbUntil = 0;
@@ -249,10 +250,10 @@ static bool driveClassOk(int cls) {
         default: return false;
     }
 }
-// Nearest car within 45m of the player that the companion can actually take:
+// Nearest car within 45m of the companion that she can actually take:
 // free driver seat, drivable class, never the vehicle the player is riding in.
 static Vehicle drivableVehicleFor(Ped player) {
-    auto p=ENTITY::GET_ENTITY_COORDS(player,true);
+    auto p=ENTITY::GET_ENTITY_COORDS(companion,true);
     auto playerVeh=PED::GET_VEHICLE_PED_IS_IN(player,false);
     Vehicle vehicles[128]; int count=worldGetAllVehicles(vehicles,128);
     Vehicle best=0; float bestD=45;
@@ -303,28 +304,66 @@ static void driveStep(Ped player, Vector3 q) {
         driveTaskAt=now+3000;
     }
 }
+// "Come to me" is always a drive, never a teleport: she takes a nearby car
+// and tracks the live player position (driveStep retargets it each tick).
+static void startDriveToPlayer(Ped player) {
+    driveToPlayer=true;
+    driveDest=ENTITY::GET_ENTITY_COORDS(player,true);
+    mode="drive";
+    driveUntil=GetTickCount64()+300000;
+    driveEnterAt=driveTaskAt=driveLeaveAt=0;
+    driveVehicle=0;
+}
+// Teleport is allowed in exactly two cases: the player's car is moving (warp
+// into a free seat — a parked car never warps), or the player is on foot and
+// >=60m away (drop beside them). Everything else comes by car or on foot.
+// A missing/dead body still respawns beside the player.
 static CmdResult recallCompanion(Ped player) {
     if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion) || ENTITY::IS_ENTITY_DEAD(companion)) {
         removeCompanion();
         return spawnCompanion(player);
     }
-    mode="follow";
-    AI::CLEAR_PED_TASKS_IMMEDIATELY(companion);
-    auto vehicle=PED::GET_VEHICLE_PED_IS_IN(player,false);
-    if (vehicle) {
-        if (PED::IS_PED_IN_VEHICLE(companion,vehicle,false)) { log("Companion recalled"); return {true,"already aboard"}; }
-        for (int seat=0;seat<VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(vehicle);++seat) {
-            if (VEHICLE::IS_VEHICLE_SEAT_FREE(vehicle,seat)) {
-                PED::SET_PED_INTO_VEHICLE(companion,vehicle,seat);
-                log("Companion warped into vehicle seat "+std::to_string(seat));
+    auto pv=PED::GET_VEHICLE_PED_IS_IN(player,false);
+    if (pv && PED::IS_PED_IN_VEHICLE(companion,pv,false)) {
+        mode="follow"; driveToPlayer=false;
+        return {true,"already aboard"};
+    }
+    auto p=ENTITY::GET_ENTITY_COORDS(player,true), q=ENTITY::GET_ENTITY_COORDS(companion,true);
+    if (pv && ENTITY::GET_ENTITY_SPEED(pv)>=1.0f) {
+        for (int seat=0;seat<VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(pv);++seat) {
+            if (VEHICLE::IS_VEHICLE_SEAT_FREE(pv,seat)) {
+                AI::CLEAR_PED_TASKS(companion);
+                PED::SET_PED_INTO_VEHICLE(companion,pv,seat);
+                mode="follow"; driveToPlayer=false;
+                log("Companion warped into moving vehicle seat "+std::to_string(seat));
                 return {true,"warped into seat "+std::to_string(seat)};
             }
         }
+        // Car moving but full: she takes her own car and chases.
+        AI::CLEAR_PED_TASKS(companion);
+        startDriveToPlayer(player);
+        log("Player car full, companion chases in another car");
+        return {true,"car full, chasing in another car"};
     }
-    auto nearby=ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(player,1.5f,1.5f,0);
-    ENTITY::SET_ENTITY_COORDS(companion,nearby.x,nearby.y,nearby.z,false,false,false,true);
-    log("Companion recalled");
-    return {true,"teleported"};
+    if (!pv && distance(p,q)>=60.0f) {
+        mode="follow"; driveToPlayer=false;
+        AI::CLEAR_PED_TASKS_IMMEDIATELY(companion);
+        auto nearby=ENTITY::GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS(player,1.5f,1.5f,0);
+        ENTITY::SET_ENTITY_COORDS(companion,nearby.x,nearby.y,nearby.z,false,false,false,true);
+        log("Companion teleported to player on foot");
+        return {true,"teleported"};
+    }
+    if (distance(p,q)>=60.0f) {
+        // Parked car and far away: no teleport, she drives over.
+        AI::CLEAR_PED_TASKS(companion);
+        startDriveToPlayer(player);
+        log("Companion coming by car");
+        return {true,"driving to player"};
+    }
+    // Close by: just come over on foot.
+    mode="follow"; driveToPlayer=false;
+    AI::CLEAR_PED_TASKS(companion);
+    return {true,"following"};
 }
 static bool isShootMode() { return mode=="shoot" || mode=="shoot_ped"; }
 struct ShootCand { Ped ped; float dist; bool aimed; };
@@ -522,18 +561,18 @@ static CmdResult execute(const json& c, Ped player) {
         return {true,""};
     }
     if (action=="drive") {
-        driveToPlayer=c.value("to","")=="player";
-        if (driveToPlayer) {
-            driveDest=ENTITY::GET_ENTITY_COORDS(player,true);
+        if (c.value("to","")=="player") {
+            startDriveToPlayer(player);
         } else {
             if (!c.contains("x") || !c.contains("y") || !c.contains("z")) return reject("missing coords");
             driveDest.x=c.at("x").get<float>(); driveDest.y=c.at("y").get<float>(); driveDest.z=c.at("z").get<float>();
             if (!std::isfinite(driveDest.x)||!std::isfinite(driveDest.y)||!std::isfinite(driveDest.z)) return reject("bad coords");
+            driveToPlayer=false;
+            mode="drive";
+            driveUntil=GetTickCount64()+300000;
+            driveEnterAt=driveTaskAt=driveLeaveAt=0;
+            driveVehicle=0;
         }
-        mode="drive";
-        driveUntil=GetTickCount64()+300000;
-        driveEnterAt=driveTaskAt=driveLeaveAt=0;
-        driveVehicle=0;
         log("Drive requested");
         return {true,""};
     }
@@ -609,8 +648,8 @@ static json snapshot(Ped player) {
             {"climb_help","支持动：[{\"action\":\"climb\"}]，在人物靠近可攀爬矮墙/栏杆时尝试翻越；不是穿墙，不能翻任意高墙，动作是否成功以之后状态为准。"},
             {"weapon_help","give_weapon: 给同伴发放白名单枪械并立即手持，车内也能发；参数 weapon=武器名（WEAPON_PISTOL/COMBATPISTOL/REVOLVER/APPISTOL/SMG/ASSAULTSMG/MICROSMG/PUMPSHOTGUN/ASSAULTSHOTGUN/ASSAULTRIFLE/CARBINERIFLE/SPECIALCARBINE/BULLPUPRIFLE/COMPACTRIFLE/SNIPERRIFLE/HEAVYSNIPER/MARKSMANRIFLE/RPG/GRENADELAUNCHER/MINIGUN/RAILGUN/HOMINGLAUNCHER/STUNGUN 等），ammo=弹药量可选默认250；重复下发同一把枪=补充弹药并装满弹匣，名单外武器会被拒绝。ped.weapon 为当前持枪名，null 表示未持枪。"},
             {"heal_help","heal: 给玩家回血；不带参数回满生命，amount 可指定回血点数不超过上限；玩家死亡或过场时不可用。"},
-            {"recall_help","recall/teleport: 把你瞬移到玩家身边；玩家在车内时直接坐进空副驾驶/后座，车满或玩家徒步时落在玩家旁边地面；任务中也可用；人物缺失时重新生成。"},
-            {"drive_help","drive: 同伴找玩家45米内驾驶位空闲的普通车开车；to=player 时开车来找玩家（实时跟随玩家位置，接近15米后下车转跟随），也可给 x,y,z 坐标开去指定地点，到达或约5分钟超时后下车；不抢玩家当前乘坐的车，摩托/船/飞机/急救等车型不参与；任务中也可用。"},
+            {"recall_help","recall: 叫同伴来找玩家。允许瞬移只有两种：玩家在行驶的车里→直接坐进空副驾驶/后座（车满则她自己找车开来追）；玩家徒步且相距≥60米→落在身边。其余不能瞬移：玩家车停着且相距≥60米→她自己开车过来；相距<60米→步行过来跟随。已坐在玩家车内时不动作；人物缺失时重新生成。"},
+            {"drive_help","drive: 同伴找自己45米内驾驶位空闲的普通车开车；to=player 时开车来找玩家（实时跟随玩家位置，接近15米后下车转跟随），也可给 x,y,z 坐标开去指定地点，到达或约5分钟超时后下车；不抢玩家当前乘坐的车，摩托/船/飞机/急救等车型不参与；任务中也可用。"},
             {"zone",ZONE::GET_NAME_OF_ZONE(p.x,p.y,p.z)}, {"mission",bool(GAMEPLAY::GET_MISSION_FLAG())},
             {"same_vehicle",bool(v&&cv&&v==cv)}}}};
     if (v) state["you"]["in_vehicle"]=VEHICLE::GET_DISPLAY_NAME_FROM_VEHICLE_MODEL(ENTITY::GET_ENTITY_MODEL(v));
@@ -667,15 +706,18 @@ static void proximitySensor(Ped player) {
 }
 
 // Driving catch-up: the player's vehicle is moving and the companion was left
-// on foot far behind -> warp her into a free passenger seat. The >10m gate keeps
-// a deliberate exit_vehicle (she steps out next to the car) from being yanked
-// straight back in on the next tick.
-static void warpIntoMovingVehicle(Ped player, Vector3 q) {
-    if (!companion || !ENTITY::DOES_ENTITY_EXIST(companion)) return;
+// on foot >10m behind -> warp straight into a free passenger seat. A full car
+// instead makes her take a nearby car and chase once >30m behind (debounced so
+// a failed "no car" search does not retry every tick). Follow mode only, so
+// explicit orders are not overridden, and the >10m gate keeps a deliberate
+// exit_vehicle from yanking her straight back in.
+static void catchUpToPlayerVehicle(Ped player, Vector3 q) {
+    if (mode!="follow" || !companion || !ENTITY::DOES_ENTITY_EXIST(companion)) return;
     if (PED::IS_PED_IN_ANY_VEHICLE(companion,false)) return;
     auto pv=PED::GET_VEHICLE_PED_IS_IN(player,false);
-    if (!pv || ENTITY::GET_ENTITY_SPEED(pv)<=0.1f) return;
-    if (distance(q,ENTITY::GET_ENTITY_COORDS(pv,true))<=10.0f) return;
+    if (!pv || ENTITY::GET_ENTITY_SPEED(pv)<=1.0f) return;
+    float d=distance(q,ENTITY::GET_ENTITY_COORDS(pv,true));
+    if (d<=10.0f) return;
     for (int seat=0;seat<VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS(pv);++seat) {
         if (VEHICLE::IS_VEHICLE_SEAT_FREE(pv,seat)) {
             PED::SET_PED_INTO_VEHICLE(companion,pv,seat);
@@ -683,6 +725,13 @@ static void warpIntoMovingVehicle(Ped player, Vector3 q) {
             return;
         }
     }
+    if (d<=30.0f) return;
+    ULONGLONG now=GetTickCount64();
+    if (now-lastAutoChaseAt<20000) return;
+    lastAutoChaseAt=now;
+    AI::CLEAR_PED_TASKS(companion);
+    startDriveToPlayer(player);
+    log("Player car full, companion takes a car to chase");
 }
 
 static void ScriptMain() {
@@ -696,7 +745,7 @@ static void ScriptMain() {
         if (worker) CloseHandle(worker);
         else { workerStarted=false; log("Cannot start HTTP worker"); }
     }
-    log("Loaded: F10 spawn/follow, F11 toggle. Chat: Ctrl+Alt+G");
+    log("Loaded: F10 spawn/call, F11 toggle. Chat: Ctrl+Alt+G");
     // One-shot registration probe: distinguishes DLC mechanism failure from a bad pack.
     for (const char* probe : {"rice_buddy", "superman", "vito_mafia", "a_f_y_hipster_02"}) {
         Hash h = GAMEPLAY::GET_HASH_KEY(const_cast<char*>(probe));
@@ -775,7 +824,7 @@ static void ScriptMain() {
             } else if (distance(p,q)>3) AI::TASK_FOLLOW_TO_OFFSET_OF_ENTITY(companion,player,1.5f,-1.5f,0,2,-1,2,true);
         } else if (mode=="goto" && distance(q,destination)<2) mode="follow";
         else if (mode=="drive" && !dodging) driveStep(player,q);
-        warpIntoMovingVehicle(player,q);
+        catchUpToPlayerVehicle(player,q);
         auto state=snapshot(player); int health=ENTITY::GET_ENTITY_HEALTH(player);
         auto pvNow=PED::GET_VEHICLE_PED_IS_IN(player,false);
         bool boardEvent=false, exitEvent=false; std::string boardName, exitName;

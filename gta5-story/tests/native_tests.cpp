@@ -262,26 +262,37 @@ int main(int argc,char** argv) {
     execute({{"action","follow"}},1); assert(mode=="follow");
     execute({{"action","stop"}},1); assert(mode=="stop");
     execute({{"action","wander"}},1); assert(mode=="wander");
-    // recall warps into a free passenger seat; teleport alias works; missions no longer block.
-    freeSeats=7; companionVehicle=0;
-    auto recalled=execute({{"action","recall"}},1); assert(recalled.ok && recalled.detail=="warped into seat 0");
-    assert(mode=="follow" && warps==1 && warpSeat==0 && teleports==0);
-    execute({{"action","teleport"}},1); assert(warps==2 && warpSeat==0);
-    mission=true;
-    execute({{"action","recall"}},1); assert(warps==3);
-    mission=false;
-    companionVehicle=100;
-    execute({{"action","recall"}},1); assert(warps==3 && teleports==0); // already aboard: no-op
-    companionVehicle=0;
-    freeSeats=0;
-    execute({{"action","recall"}},1); assert(teleports==1); // full car: ground fallback
-    freeSeats=7; playerInVehicle=false;
-    execute({{"action","recall"}},1); assert(teleports==2); // player on foot: ground teleport
-    mission=true;
-    execute({{"action","recall"}},1); assert(teleports==3);
-    mission=false; playerInVehicle=true;
-    // drive: companion takes a nearby car's free driver seat, drives to coords, exits on arrival.
+    // recall: teleport only while the player is in a MOVING vehicle (warp into
+    // a free seat; a full car makes her chase in her own car) or when the
+    // player is on foot and >=60m away. Parked car or <60m means no teleport.
     auto vec=[](float x,float y,float z){ Vector3 v{}; v.x=x; v.y=y; v.z=z; return v; };
+    freeSeats=7; companionVehicle=0; warps=0; teleports=0; mode="follow"; driveToPlayer=false;
+    entCoords[1]=vec(0,0,0); entCoords[9]=vec(0,50,0); entCoords[100]=vec(0,0,0);
+    entSpeed[100]=5.0f; playerInVehicle=true;
+    auto recalled=execute({{"action","recall"}},1);
+    assert(recalled.ok && recalled.detail=="warped into seat 0" && warps==1 && warpSeat==0 && teleports==0);
+    execute({{"action","teleport"}},1); assert(warps==2);
+    mission=true;
+    execute({{"action","recall"}},1); assert(warps==3); // missions don't block
+    mission=false;
+    mode="follow"; companionVehicle=100;
+    auto aboard=execute({{"action","recall"}},1);
+    assert(aboard.ok && aboard.detail=="already aboard" && mode=="follow" && warps==3);
+    companionVehicle=0;
+    entSpeed[100]=0.0f; entCoords[9]=vec(0,100,0); // parked car 100m away: drives over
+    execute({{"action","recall"}},1); assert(mode=="drive" && driveToPlayer && warps==3 && teleports==0);
+    mode="follow"; driveToPlayer=false;
+    entCoords[9]=vec(0,10,0); // parked car 10m away: close -> comes on foot
+    execute({{"action","recall"}},1); assert(mode=="follow" && teleports==0 && !driveToPlayer);
+    entSpeed[100]=5.0f; freeSeats=0; entCoords[9]=vec(0,50,0); // moving but full: chases
+    execute({{"action","recall"}},1); assert(mode=="drive" && warps==3 && teleports==0);
+    mode="follow"; driveToPlayer=false; freeSeats=7;
+    playerInVehicle=false; entCoords[9]=vec(0,100,0); // on foot 100m: ground teleport
+    execute({{"action","recall"}},1); assert(teleports==1 && mode=="follow");
+    entCoords[9]=vec(0,10,0); // on foot 10m: no teleport, walks over via follow
+    execute({{"action","recall"}},1); assert(teleports==1 && mode=="follow");
+    playerInVehicle=true; entCoords.clear(); entSpeed.clear();
+    // drive: companion takes a nearby car's free driver seat, drives to coords, exits on arrival.
     entCoords[1]=vec(0,0,0); entCoords[200]=vec(10,0,0);
     testVehicles[0]=200; testVehicleCount=1; driverSeatFree=true; vehicleClass=0; driverPed=0;
     execute({{"action","drive"},{"x",500.0},{"y",0.0},{"z",0.0}},1);
@@ -344,18 +355,30 @@ int main(int argc,char** argv) {
     assert(pendingEvents.empty() && fleeCalls==1);
     companionVehicle=0; playerInVehicle=true; entCoords.clear(); entSpeed.clear();
     pendingEvents=json::array(); mode="follow";
-    // Driving catch-up: moving player vehicle + companion left far on foot
-    // warps her into a free seat; stationary/close/aboard/no-seat stay put.
-    warps=0; companionVehicle=0; playerInVehicle=true; freeSeats=7;
+    // Driving catch-up: moving player vehicle + companion left behind on foot
+    // warps into a free seat; a full car makes her take a car and chase beyond
+    // 30m (debounced). Parked player car, close range, aboard, or non-follow
+    // modes stay put.
+    warps=0; companionVehicle=0; playerInVehicle=true; freeSeats=7; lastAutoChaseAt=0;
     entCoords[1]=vec(0,0,0); entCoords[9]=vec(0,50,0); entCoords[100]=vec(0,0,0);
-    entSpeed[100]=0.0f;
-    warpIntoMovingVehicle(1,vec(0,50,0)); assert(warps==0); // parked: no warp
+    entSpeed[100]=0.0f; mode="follow";
+    catchUpToPlayerVehicle(1,vec(0,50,0)); assert(warps==0 && mode=="follow"); // parked
     entSpeed[100]=5.0f;
-    warpIntoMovingVehicle(1,vec(0,5,0)); assert(warps==0); // 5m behind: deliberate exit stays
-    warpIntoMovingVehicle(1,vec(0,50,0)); assert(warps==1 && warpSeat==0); // 50m behind: warped in
-    companionVehicle=200; warpIntoMovingVehicle(1,vec(0,50,0)); assert(warps==1); // already aboard
-    companionVehicle=0; freeSeats=0; warpIntoMovingVehicle(1,vec(0,50,0)); assert(warps==1); // no free seat
-    freeSeats=7; entCoords.clear(); entSpeed.clear(); companionVehicle=0; mode="follow";
+    catchUpToPlayerVehicle(1,vec(0,5,0)); assert(warps==0 && mode=="follow"); // 5m: exit stays
+    catchUpToPlayerVehicle(1,vec(0,50,0)); assert(warps==1 && warpSeat==0); // 50m: warped in
+    companionVehicle=200; catchUpToPlayerVehicle(1,vec(0,50,0)); assert(warps==1); // aboard
+    companionVehicle=0; freeSeats=0;
+    catchUpToPlayerVehicle(1,vec(0,20,0)); assert(warps==1 && mode=="follow"); // full but close
+    catchUpToPlayerVehicle(1,vec(0,50,0));
+    assert(mode=="drive" && driveToPlayer && warps==1); // full & far: takes a car
+    mode="follow"; driveToPlayer=false;
+    catchUpToPlayerVehicle(1,vec(0,50,0)); assert(mode=="follow"); // debounced retry
+    mode="stop"; lastAutoChaseAt=0;
+    catchUpToPlayerVehicle(1,vec(0,50,0)); assert(mode=="stop"); // order kept
+    mode="follow"; playerInVehicle=false;
+    catchUpToPlayerVehicle(1,vec(0,50,0)); assert(mode=="follow"); // player on foot
+    playerInVehicle=true; freeSeats=7; entCoords.clear(); entSpeed.clear(); companionVehicle=0;
+    mode="follow"; driveToPlayer=false; driveUntil=0; driveVehicle=0; lastAutoChaseAt=0;
     // drive to=player: destination tracks the live player position and the
     // companion bails out once she closes within 15m of the player.
     entCoords[1]=vec(300,0,0); companionVehicle=200; driverPed=9; mode="drive";
