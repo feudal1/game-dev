@@ -1,0 +1,9 @@
+Archive name="AICommanderTuning" blocksize="262144"
+TOCStart name="aic_tuning" alias="data" path="" relativeroot=""
+FileSettingsStart defverification="crc" defcompression="buffer_compress"
+FileSettingsEnd
+scar\scarutil.scar
+scar\aic_lib.scar
+ai\personality\default.ai
+ai\personality\default_skirmish.ai
+TOCEnd

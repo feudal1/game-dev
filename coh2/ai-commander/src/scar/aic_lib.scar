@@ -1,0 +1,497 @@
+-----------------------------------------------------------------------
+-- AI Commander core library (shared brain)
+--
+-- Loaded by the AI Commander win condition AND by the global
+-- scarutil.scar override inside the tuning pack (campaign + every
+-- other mode). Requires ScarUtil already imported by the caller.
+--
+-- The human is an observer only: all commands are removed and the
+-- army is played for them. Three layouts:
+--
+--   observe_transfer (skirmish, allied AI present):
+--       the human's whole army + base is handed to the allied AI
+--       player; the human can only watch and ping orders.
+--   observe_auto (campaign / skirmish without an AI ally):
+--       this script autopilots the human's squads directly:
+--       combat squads attack-move / capture, builders take points.
+--       No strike groups are formed in campaign so scripted allied
+--       AI behaviour is never disturbed.
+--
+-- Map pings still work in every mode: a locked strike force drawn
+-- from the allied AI attack-moves to the ping, or in observe_auto
+-- the human's own combat squads take the order instead.
+--
+-- Battle state is printed as single-line "[AIC] {json}" records for
+-- coh2_bridge.py, which forwards them to the game-buddy aiped
+-- dialogue server (127.0.0.1:8809) for companion commentary.
+-----------------------------------------------------------------------
+
+AICMD_STRIKE_MAX = 6
+AICMD_TICK = 8
+AICMD_AUTO_TICK = 15
+AICMD_STATE_TICK = 20
+AICMD_PING_POINT_RADIUS = 60
+
+-- blueprint name fragments identifying non-combat squads
+AICMD_BUILDER_NAMES = { "engineer", "sapper", "pioneer", "echelon",
+	"builder", "medic", "ambulance", "kitchen", "hq" }
+
+g_aic = {
+	inited = false,
+	mode = "none",
+	humans = {},
+	allies = {},        -- AI players allied to a human (skirmish)
+	takeover = nil,     -- AI player receiving the human's army
+	auto = nil,         -- sgroup of human combat squads (observe_auto)
+	builders = nil,     -- sgroup of human builder squads
+	scratch = nil,      -- scratch egroup for point orders
+	points = nil,
+	ping_pos = nil,
+	last_target = nil,  -- entity id of last autopilot objective
+	point_owners = {},  -- entity gameid -> "us" | "them" | "world"
+	gameover = false,
+}
+
+local function AICmd_Log(json)
+	print("[AIC] " .. json)
+end
+
+-----------------------------------------------------------------------
+-- squad filtering
+-----------------------------------------------------------------------
+function AICmd_IsBuilderSquad(squad)
+	local bp = Squad_GetBlueprint(squad)
+	if bp == nil then
+		return false
+	end
+	local name = BP_GetName(bp)
+	if name == nil then
+		return false
+	end
+	name = string.lower(name)
+	for _, pat in ipairs(AICMD_BUILDER_NAMES) do
+		if string.find(name, pat, 1, true) ~= nil then
+			return true
+		end
+	end
+	return false
+end
+
+-----------------------------------------------------------------------
+-- strike force bookkeeping (squads locked out of the engine AI and
+-- driven by this script - they answer to pings)
+-----------------------------------------------------------------------
+local function AICmd_RefillStrike(a)
+	if SGroup_CountSpawned(a.strike) >= AICMD_STRIKE_MAX then
+		return
+	end
+	local squads = Player_GetSquads(a.player)
+	if squads == nil then
+		return
+	end
+	for k = 1, SGroup_CountSpawned(squads) do
+		if SGroup_CountSpawned(a.strike) >= AICMD_STRIKE_MAX then
+			break
+		end
+		local squad = SGroup_GetSpawnedSquadAt(squads, k)
+		if squad ~= nil
+			and not AICmd_IsBuilderSquad(squad)
+			and not SGroup_ContainsSquad(a.strike, Squad_GetGameID(squad))
+		then
+			SGroup_Add(a.strike, squad)
+			AI_LockSquad(a.player, squad)
+		end
+	end
+end
+
+-----------------------------------------------------------------------
+-- observe_transfer: hand the human's entire army to the AI ally
+-----------------------------------------------------------------------
+local function AICmd_Handover()
+	if g_aic.takeover == nil then
+		return
+	end
+	for _, h in ipairs(g_aic.humans) do
+		if Player_IsAlive(h) then
+			local e = Player_GetEntities(h)
+			if e ~= nil then
+				EGroup_SetPlayerOwner(e, g_aic.takeover)
+			end
+			local s = Player_GetSquads(h)
+			if s ~= nil then
+				SGroup_SetPlayerOwner(s, g_aic.takeover)
+			end
+		end
+	end
+end
+
+-----------------------------------------------------------------------
+-- observe_auto: direct autopilot of the human's own squads
+-- (campaign missions and skirmishes without an AI ally)
+-----------------------------------------------------------------------
+local function AICmd_RefillAuto()
+	SGroup_Clear(g_aic.auto)
+	SGroup_Clear(g_aic.builders)
+	for _, h in ipairs(g_aic.humans) do
+		if Player_IsAlive(h) then
+			local squads = Player_GetSquads(h)
+			if squads ~= nil then
+				for k = 1, SGroup_CountSpawned(squads) do
+					local squad = SGroup_GetSpawnedSquadAt(squads, k)
+					if squad ~= nil then
+						if AICmd_IsBuilderSquad(squad) then
+							SGroup_Add(g_aic.builders, squad)
+						else
+							SGroup_Add(g_aic.auto, squad)
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
+-- pick the autopilot objective: nearest capturable point to our force,
+-- otherwise the biggest enemy squad concentration on the map.
+local function AICmd_AutoObjective()
+	local base = nil
+	if SGroup_CountSpawned(g_aic.auto) > 0 then
+		base = SGroup_GetPosition(g_aic.auto)
+	end
+	if base == nil then
+		return nil
+	end
+
+	local best, bestD = nil, 999999
+	local team = Player_GetTeam(g_aic.humans[1])
+	for p = 1, EGroup_CountSpawned(g_aic.points) do
+		local e = EGroup_GetSpawnedEntityAt(g_aic.points, p)
+		if e ~= nil and not Team_OwnsEntity(team, e) then
+			local d = World_DistancePointToPoint(base, Entity_GetPosition(e))
+			if d < bestD then
+				best, bestD = e, d
+			end
+		end
+	end
+	if best ~= nil then
+		return best
+	end
+
+	-- no point to take: go hunting
+	local enemyTeam = Team_GetEnemyTeam(team)
+	if enemyTeam ~= nil then
+		local conc = Team_GetSquadConcentration(enemyTeam, false, nil, nil, false, nil)
+		if conc ~= nil and SGroup_CountSpawned(conc) > 0 then
+			return SGroup_GetPosition(conc)
+		end
+	end
+	return nil
+end
+
+local function AICmd_AutoTick()
+	AICmd_RefillAuto()
+
+	-- explicit ping beats everything
+	if g_aic.ping_pos ~= nil then
+		if SGroup_CountSpawned(g_aic.auto) > 0 then
+			Cmd_AttackMove(g_aic.auto, g_aic.ping_pos)
+		end
+		g_aic.ping_pos = nil
+		g_aic.last_target = nil
+		return
+	end
+
+	-- re-evaluate the objective; leave squads alone while the
+	-- current target is still valid so captures are not cancelled
+	local target = AICmd_AutoObjective()
+	if target == nil then
+		return
+	end
+
+	if scartype(target) == ST_ENTITY then
+		local tid = Entity_GetGameID(target)
+		if g_aic.last_target == tid then
+			return
+		end
+		g_aic.last_target = tid
+		-- entity objective: attack-move then capture
+		EGroup_Clear(g_aic.scratch)
+		EGroup_Add(g_aic.scratch, target)
+		if SGroup_CountSpawned(g_aic.auto) > 0 then
+			Cmd_AttackMoveThenCapture(g_aic.auto, g_aic.scratch, false)
+		end
+		if SGroup_CountSpawned(g_aic.builders) > 0 then
+			Cmd_MoveToThenCapture(g_aic.builders, g_aic.scratch, false)
+		end
+	else
+		-- position objective (enemy concentration): always re-issue
+		g_aic.last_target = nil
+		if SGroup_CountSpawned(g_aic.auto) > 0 then
+			Cmd_AttackMove(g_aic.auto, target)
+		end
+	end
+end
+
+-----------------------------------------------------------------------
+-- strategic-point helpers
+-----------------------------------------------------------------------
+local function AICmd_PointValue(entity)
+	if Entity_IsOfType(entity, "victory_point") then
+		return 4
+	elseif Entity_IsOfType(entity, "strategic_node_fuel") then
+		return 3
+	elseif Entity_IsOfType(entity, "strategic_node_munitions") then
+		return 2.5
+	elseif Entity_IsOfType(entity, "strategic_node") then
+		return 1
+	end
+	return 0
+end
+
+local function AICmd_PointKind(entity)
+	if Entity_IsOfType(entity, "victory_point") then
+		return "vp"
+	elseif Entity_IsOfType(entity, "strategic_node_fuel") then
+		return "fuel"
+	elseif Entity_IsOfType(entity, "strategic_node_munitions") then
+		return "muni"
+	end
+	return "point"
+end
+
+local function AICmd_NearestPoint(pos, maxDist)
+	local best, bestD = nil, maxDist
+	for i = 1, EGroup_CountSpawned(g_aic.points) do
+		local e = EGroup_GetSpawnedEntityAt(g_aic.points, i)
+		local d = World_DistancePointToPoint(pos, Entity_GetPosition(e))
+		if d < bestD then
+			best, bestD = e, d
+		end
+	end
+	return best
+end
+
+-----------------------------------------------------------------------
+-- commander orders (ping -> strike force attack-move)
+-----------------------------------------------------------------------
+local function AICmd_ExecuteOrder(pos)
+	local total = 0
+	for _, a in ipairs(g_aic.allies) do
+		local count = SGroup_CountSpawned(a.strike)
+		if count > 0 then
+			Cmd_AttackMove(a.strike, pos)
+			total = total + count
+			SGroup_CreateKickerMessage(a.strike, a.commander,
+				"AI Commander: strike force moving")
+		end
+		local point = AICmd_NearestPoint(pos, AICMD_PING_POINT_RADIUS)
+		if point ~= nil then
+			AI_SetCaptureImportanceBonus(a.player, point, 10)
+		end
+	end
+	if g_aic.mode == "observe_auto" then
+		g_aic.ping_pos = pos
+	end
+	AICmd_Log('{"ev":"order","msg":"attack order issued","strike":'
+		.. total .. '}')
+end
+
+function AICmd_OnPing(...)
+	local pos, pinger
+	for i = 1, select('#', ...) do
+		local v = select(i, ...)
+		local t = scartype(v)
+		if t == ST_SCARPOS then
+			pos = v
+		elseif t == ST_PLAYER then
+			pinger = v
+		end
+	end
+	if pos == nil then
+		return
+	end
+	if pinger ~= nil and not Player_IsHuman(pinger) then
+		return
+	end
+	AICmd_ExecuteOrder(pos)
+end
+
+-----------------------------------------------------------------------
+-- baseline importance layer (all AI players, both sides)
+-----------------------------------------------------------------------
+local function AICmd_Reimportance()
+	EGroup_Clear(g_aic.points)
+	World_GetStrategyPoints(g_aic.points, true)
+	local numPoints = EGroup_CountSpawned(g_aic.points)
+	if numPoints == 0 then
+		return
+	end
+
+	for i = 1, World_GetPlayerCount() do
+		local player = World_GetPlayerAt(i)
+		if AI_IsAIPlayer(player) then
+			local team = Player_GetTeam(player)
+			for p = 1, numPoints do
+				local entity = EGroup_GetSpawnedEntityAt(g_aic.points, p)
+				local value = AICmd_PointValue(entity)
+				if Team_OwnsEntity(team, entity) then
+					AI_SetMilitaryPointImportance(player, entity, value * 0.5)
+				elseif World_OwnsEntity(entity) then
+					AI_SetCaptureImportanceBonus(player, entity, value * 1.2)
+				else
+					AI_SetCaptureImportanceBonus(player, entity, value)
+				end
+			end
+		end
+	end
+end
+
+-----------------------------------------------------------------------
+-- battle-report layer: prints [AIC] {json} for the file bridge
+-----------------------------------------------------------------------
+local function AICmd_OwnerOf(entity)
+	if World_OwnsEntity(entity) then
+		return "world"
+	end
+	local team = Player_GetTeam(g_aic.humans[1])
+	if Team_OwnsEntity(team, entity) then
+		return "us"
+	end
+	return "them"
+end
+
+local function AICmd_StateTick()
+	if #g_aic.humans == 0 then
+		return
+	end
+
+	EGroup_Clear(g_aic.points)
+	World_GetStrategyPoints(g_aic.points, true)
+	local usPts, themPts = 0, 0
+	for p = 1, EGroup_CountSpawned(g_aic.points) do
+		local e = EGroup_GetSpawnedEntityAt(g_aic.points, p)
+		local id = Entity_GetGameID(e)
+		local owner = AICmd_OwnerOf(e)
+		local prev = g_aic.point_owners[id]
+		if prev ~= nil and prev ~= owner then
+			if owner == "us" then
+				AICmd_Log('{"ev":"point_gained","msg":"our AI captured a '
+					.. AICmd_PointKind(e) .. ' point"}')
+			elseif owner == "them" then
+				AICmd_Log('{"ev":"point_lost","msg":"the enemy took a '
+					.. AICmd_PointKind(e) .. ' point from us"}')
+			end
+		end
+		g_aic.point_owners[id] = owner
+		if owner == "us" then
+			usPts = usPts + 1
+		elseif owner == "them" then
+			themPts = themPts + 1
+		end
+	end
+
+	local strikeN = 0
+	for _, a in ipairs(g_aic.allies) do
+		strikeN = strikeN + SGroup_CountSpawned(a.strike)
+	end
+	local autoN = 0
+	local builderN = 0
+	if g_aic.auto ~= nil then
+		autoN = SGroup_CountSpawned(g_aic.auto)
+		builderN = SGroup_CountSpawned(g_aic.builders)
+	end
+	AICmd_Log('{"ev":"state","mode":"' .. g_aic.mode
+		.. '","strike":' .. strikeN
+		.. ',"auto":' .. autoN
+		.. ',"builders":' .. builderN
+		.. ',"us_pts":' .. usPts
+		.. ',"them_pts":' .. themPts .. '}')
+
+	if not g_aic.gameover and World_IsGameOver() then
+		g_aic.gameover = true
+		AICmd_Log('{"ev":"match_end","msg":"match ended"}')
+	end
+end
+
+-----------------------------------------------------------------------
+-- maintenance tick
+-----------------------------------------------------------------------
+local function AICmd_Tick()
+	for _, a in ipairs(g_aic.allies) do
+		if Player_IsAlive(a.player) then
+			AICmd_RefillStrike(a)
+		end
+	end
+	if g_aic.mode == "observe_transfer" then
+		AICmd_Handover()
+	end
+end
+
+-----------------------------------------------------------------------
+-- init
+-----------------------------------------------------------------------
+function AICmd_Enable()
+	if g_aic.inited then
+		return
+	end
+
+	g_aic.points = EGroup_CreateIfNotFound("aic_strategic_points")
+	g_aic.scratch = EGroup_CreateIfNotFound("aic_scratch")
+	g_aic.auto = SGroup_CreateIfNotFound("aic_auto")
+	g_aic.builders = SGroup_CreateIfNotFound("aic_builders")
+
+	-- campaign/scenario scars do not live under winconditions/
+	local file = string.lower(Misc_GetScarFullFilename() or "")
+	local isCampaign = string.find(file, "winconditions") == nil
+
+	for i = 1, World_GetPlayerCount() do
+		local p = World_GetPlayerAt(i)
+		if Player_IsHuman(p) then
+			table.insert(g_aic.humans, p)
+		end
+	end
+
+	-- strike groups are only set up outside campaign: locking squads of
+	-- a scripted campaign ally could break mission scripting
+	local commander = g_aic.humans[1]
+	if commander ~= nil and not isCampaign then
+		for i = 1, World_GetPlayerCount() do
+			local p = World_GetPlayerAt(i)
+			if AI_IsAIPlayer(p) and Player_IsAllied(commander, p) then
+				table.insert(g_aic.allies, {
+					player = p,
+					commander = commander,
+					strike = SGroup_CreateIfNotFound("aic_strike_" .. i),
+				})
+			end
+		end
+	end
+
+	-- observer seat: the human cannot issue unit commands anywhere
+	for _, h in ipairs(g_aic.humans) do
+		Player_SetAllCommandAvailabilityInternal(h, ITEM_REMOVED,
+			"AI Commander is playing")
+	end
+
+	-- pick the operating mode
+	if isCampaign or #g_aic.allies == 0 then
+		g_aic.mode = "observe_auto"
+	else
+		g_aic.mode = "observe_transfer"
+		g_aic.takeover = g_aic.allies[1].player
+	end
+
+	Rule_AddInterval(AICmd_Tick, AICMD_TICK)
+	Rule_AddInterval(AICmd_Reimportance, 15)
+	Rule_AddInterval(AICmd_StateTick, AICMD_STATE_TICK)
+	if g_aic.mode == "observe_auto" then
+		Rule_AddInterval(AICmd_AutoTick, AICMD_AUTO_TICK)
+	end
+	Rule_AddGlobalEvent(AICmd_OnPing, GE_Ping)
+
+	AICmd_Log('{"ev":"hello","mode":"' .. g_aic.mode
+		.. '","humans":' .. #g_aic.humans
+		.. ',"allies":' .. #g_aic.allies .. '}')
+
+	g_aic.inited = true
+end

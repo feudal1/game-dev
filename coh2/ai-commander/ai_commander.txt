@@ -4,6 +4,7 @@ FileSettingsStart defverification="crc" defcompression="buffer_compress"
 FileSettingsEnd
 game\winconditions\ai_commander.win
 scar\winconditions\ai_commander.scar
+scar\aic_lib.scar
 ai\personality\default.ai
 ai\personality\default_skirmish.ai
 TOCEnd
