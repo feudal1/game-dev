@@ -2,22 +2,94 @@
 -- AI Commander win condition
 --
 -- Victory rules: vanilla Victory Point + Annihilate (imported as-is).
--- Custom layer: a "commander" that periodically re-scores every
--- strategic point on the map and steers each AI player via
--- AI_SetCaptureImportanceBonus / AI_SetMilitaryPointImportance,
--- so the built-in AI prioritises fuel/munition points, victory points
--- and defending threatened territory instead of spreading evenly.
+--
+-- Custom layers:
+--  1) Strike force: every AI player allied to a human gets a strike
+--     group (up to AICMD_STRIKE_MAX non-builder squads) locked out of
+--     the engine AI via AI_LockSquad and driven by this script.
+--     Ping the map and the strike force attack-moves there.
+--  2) Focus target: a ping near a strategic point massively raises its
+--     capture importance for allied AI, so the rest of the ally army
+--     pushes the same objective.
+--  3) Baseline: every 15s all strategic points are re-scored and each
+--     AI player gets capture/military importance bonuses by point type
+--     (VP > fuel > munitions > normal), allied or enemy.
 -----------------------------------------------------------------------
 
 import("ScarUtil.scar")
 import("WinConditions/VictoryPointPlusAnnihilate.scar")
 
-g_aic_points = nil
+AICMD_STRIKE_MAX = 6
+AICMD_TICK = 8
+AICMD_POINT_TIGHTEN_RADIUS = 40
+AICMD_PING_POINT_RADIUS = 60
+
+-- blueprint name fragments identifying non-combat squads to leave with
+-- the engine AI (they keep building/expanding the base)
+AICMD_BUILDER_NAMES = { "engineer", "sapper", "pioneer", "echelon",
+	"builder", "medic", "ambulance", "kitchen", "hq" }
+
+g_aic = { allies = {}, points = nil }
 
 -----------------------------------------------------------------------
--- Scoring: how attractive a point is for the given AI player
+-- squad filtering
 -----------------------------------------------------------------------
-local function AICommander_BaseValue(entity)
+local function AICmd_IsBuilderSquad(squad)
+	local bp = Squad_GetBlueprint(squad)
+	if bp == nil then
+		return false
+	end
+	local name = BP_GetName(bp)
+	if name == nil then
+		return false
+	end
+	name = string.lower(name)
+	for _, pat in ipairs(AICMD_BUILDER_NAMES) do
+		if string.find(name, pat, 1, true) ~= nil then
+			return true
+		end
+	end
+	return false
+end
+
+-----------------------------------------------------------------------
+-- strike force bookkeeping
+-----------------------------------------------------------------------
+local function AICmd_Refill(a)
+	if SGroup_CountSpawned(a.strike) >= AICMD_STRIKE_MAX then
+		return
+	end
+	local squads = Player_GetSquads(a.player)
+	if squads == nil then
+		return
+	end
+	for k = 1, SGroup_CountSpawned(squads) do
+		if SGroup_CountSpawned(a.strike) >= AICMD_STRIKE_MAX then
+			break
+		end
+		local squad = SGroup_GetSpawnedSquadAt(squads, k)
+		if squad ~= nil
+			and not AICmd_IsBuilderSquad(squad)
+			and not SGroup_ContainsSquad(a.strike, Squad_GetGameID(squad))
+		then
+			SGroup_Add(a.strike, squad)
+			AI_LockSquad(a.player, squad)
+		end
+	end
+end
+
+local function AICmd_Tick()
+	for _, a in ipairs(g_aic.allies) do
+		if Player_IsAlive(a.player) then
+			AICmd_Refill(a)
+		end
+	end
+end
+
+-----------------------------------------------------------------------
+-- strategic-point helpers
+-----------------------------------------------------------------------
+local function AICmd_PointValue(entity)
 	if Entity_IsOfType(entity, "victory_point") then
 		return 4
 	elseif Entity_IsOfType(entity, "strategic_node_fuel") then
@@ -30,11 +102,66 @@ local function AICommander_BaseValue(entity)
 	return 0
 end
 
-local function AICommander_Think()
-	EGroup_Clear(g_aic_points)
-	World_GetStrategyPoints(g_aic_points, true)
+local function AICmd_NearestPoint(pos, maxDist)
+	local best, bestD = nil, maxDist
+	for i = 1, EGroup_CountSpawned(g_aic.points) do
+		local e = EGroup_GetSpawnedEntityAt(g_aic.points, i)
+		local d = World_DistancePointToPoint(pos, Entity_GetPosition(e))
+		if d < bestD then
+			best, bestD = e, d
+		end
+	end
+	return best
+end
 
-	local numPoints = EGroup_CountSpawned(g_aic_points)
+-----------------------------------------------------------------------
+-- commander orders
+-----------------------------------------------------------------------
+local function AICmd_ExecuteOrder(pos)
+	for _, a in ipairs(g_aic.allies) do
+		local count = SGroup_CountSpawned(a.strike)
+		if count > 0 then
+			Cmd_AttackMove(a.strike, pos)
+			SGroup_CreateKickerMessage(a.strike, a.commander,
+				"AI Commander: strike force moving")
+		end
+
+		-- also pull the rest of the ally army toward a nearby point
+		local point = AICmd_NearestPoint(pos, AICMD_PING_POINT_RADIUS)
+		if point ~= nil then
+			AI_SetCaptureImportanceBonus(a.player, point, 10)
+		end
+	end
+end
+
+-- GE_Ping handler: parse whatever the engine hands us defensively.
+function AICmd_OnPing(...)
+	local pos, pinger
+	for i = 1, select('#', ...) do
+		local v = select(i, ...)
+		local t = scartype(v)
+		if t == ST_SCARPOS then
+			pos = v
+		elseif t == ST_PLAYER then
+			pinger = v
+		end
+	end
+	if pos == nil then
+		return
+	end
+	if pinger ~= nil and not Player_IsHuman(pinger) then
+		return
+	end
+	AICmd_ExecuteOrder(pos)
+end
+
+-----------------------------------------------------------------------
+-- baseline importance layer (all AI players, both sides)
+-----------------------------------------------------------------------
+local function AICmd_Reimportance()
+	EGroup_Clear(g_aic.points)
+	World_GetStrategyPoints(g_aic.points, true)
+	local numPoints = EGroup_CountSpawned(g_aic.points)
 	if numPoints == 0 then
 		return
 	end
@@ -44,17 +171,13 @@ local function AICommander_Think()
 		if AI_IsAIPlayer(player) then
 			local team = Player_GetTeam(player)
 			for p = 1, numPoints do
-				local entity = EGroup_GetSpawnedEntityAt(g_aic_points, p)
-				local value = AICommander_BaseValue(entity)
-
+				local entity = EGroup_GetSpawnedEntityAt(g_aic.points, p)
+				local value = AICmd_PointValue(entity)
 				if Team_OwnsEntity(team, entity) then
-					-- Already ours: worth defending, weight by point value
 					AI_SetMilitaryPointImportance(player, entity, value * 0.5)
 				elseif World_OwnsEntity(entity) then
-					-- Neutral point: free grab, slight bonus to take it early
 					AI_SetCaptureImportanceBonus(player, entity, value * 1.2)
 				else
-					-- Enemy held: worth taking
 					AI_SetCaptureImportanceBonus(player, entity, value)
 				end
 			end
@@ -63,11 +186,36 @@ local function AICommander_Think()
 end
 
 -----------------------------------------------------------------------
--- Init
+-- init
 -----------------------------------------------------------------------
-local function AICommander_OnInit()
-	g_aic_points = EGroup_CreateIfNotFound("aic_strategic_points")
-	Rule_AddInterval(AICommander_Think, 15)
+local function AICmd_OnInit()
+	g_aic.points = EGroup_CreateIfNotFound("aic_strategic_points")
+
+	local commander = nil
+	for i = 1, World_GetPlayerCount() do
+		local p = World_GetPlayerAt(i)
+		if Player_IsHuman(p) then
+			commander = p
+		end
+	end
+
+	for i = 1, World_GetPlayerCount() do
+		local p = World_GetPlayerAt(i)
+		if AI_IsAIPlayer(p)
+			and commander ~= nil
+			and Player_IsAllied(commander, p)
+		then
+			table.insert(g_aic.allies, {
+				player = p,
+				commander = commander,
+				strike = SGroup_CreateIfNotFound("aic_strike_" .. i),
+			})
+		end
+	end
+
+	Rule_AddInterval(AICmd_Tick, AICMD_TICK)
+	Rule_AddInterval(AICmd_Reimportance, 15)
+	Rule_AddGlobalEvent(AICmd_OnPing, GE_Ping)
 end
 
-Scar_AddInit(AICommander_OnInit)
+Scar_AddInit(AICmd_OnInit)
