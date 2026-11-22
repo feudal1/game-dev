@@ -9,3 +9,8 @@
 *.exp
 __pycache__/
 *.pyc
+
+# coh2：解包出的原版资源与打包产物不进库
+coh2/_vanilla/
+coh2/**/*.sga
+coh2/**/*.sga.list

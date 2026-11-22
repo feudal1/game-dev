@@ -1,0 +1,9 @@
+Archive name="AICommander" blocksize="262144"
+TOCStart name="ai_commander" alias="data" path="" relativeroot=""
+FileSettingsStart defverification="crc" defcompression="buffer_compress"
+FileSettingsEnd
+game\winconditions\ai_commander.win
+scar\winconditions\ai_commander.scar
+ai\personality\default.ai
+ai\personality\default_skirmish.ai
+TOCEnd

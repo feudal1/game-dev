@@ -1,0 +1,73 @@
+-----------------------------------------------------------------------
+-- AI Commander win condition
+--
+-- Victory rules: vanilla Victory Point + Annihilate (imported as-is).
+-- Custom layer: a "commander" that periodically re-scores every
+-- strategic point on the map and steers each AI player via
+-- AI_SetCaptureImportanceBonus / AI_SetMilitaryPointImportance,
+-- so the built-in AI prioritises fuel/munition points, victory points
+-- and defending threatened territory instead of spreading evenly.
+-----------------------------------------------------------------------
+
+import("ScarUtil.scar")
+import("WinConditions/VictoryPointPlusAnnihilate.scar")
+
+g_aic_points = nil
+
+-----------------------------------------------------------------------
+-- Scoring: how attractive a point is for the given AI player
+-----------------------------------------------------------------------
+local function AICommander_BaseValue(entity)
+	if Entity_IsOfType(entity, "victory_point") then
+		return 4
+	elseif Entity_IsOfType(entity, "strategic_node_fuel") then
+		return 3
+	elseif Entity_IsOfType(entity, "strategic_node_munitions") then
+		return 2.5
+	elseif Entity_IsOfType(entity, "strategic_node") then
+		return 1
+	end
+	return 0
+end
+
+local function AICommander_Think()
+	EGroup_Clear(g_aic_points)
+	World_GetStrategyPoints(g_aic_points, true)
+
+	local numPoints = EGroup_CountSpawned(g_aic_points)
+	if numPoints == 0 then
+		return
+	end
+
+	for i = 1, World_GetPlayerCount() do
+		local player = World_GetPlayerAt(i)
+		if AI_IsAIPlayer(player) then
+			local team = Player_GetTeam(player)
+			for p = 1, numPoints do
+				local entity = EGroup_GetSpawnedEntityAt(g_aic_points, p)
+				local value = AICommander_BaseValue(entity)
+
+				if Team_OwnsEntity(team, entity) then
+					-- Already ours: worth defending, weight by point value
+					AI_SetMilitaryPointImportance(player, entity, value * 0.5)
+				elseif World_OwnsEntity(entity) then
+					-- Neutral point: free grab, slight bonus to take it early
+					AI_SetCaptureImportanceBonus(player, entity, value * 1.2)
+				else
+					-- Enemy held: worth taking
+					AI_SetCaptureImportanceBonus(player, entity, value)
+				end
+			end
+		end
+	end
+end
+
+-----------------------------------------------------------------------
+-- Init
+-----------------------------------------------------------------------
+local function AICommander_OnInit()
+	g_aic_points = EGroup_CreateIfNotFound("aic_strategic_points")
+	Rule_AddInterval(AICommander_Think, 15)
+end
+
+Scar_AddInit(AICommander_OnInit)

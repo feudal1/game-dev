@@ -1,0 +1,70 @@
+import("skirmish.ai")
+
+-----------------------------------------------------------------------
+-- AI Commander personality (overrides the stock default.ai inside this
+-- win condition pack).
+--
+-- The engine runs the standard skirmish brain; this file tunes the
+-- aisettings_* globals in phases so the AI expands faster early,
+-- contests the mid-game harder and removes capture-ratio caps late.
+-----------------------------------------------------------------------
+
+AICP_PHASE_EARLY = 1
+AICP_PHASE_MID   = 2
+AICP_PHASE_LATE  = 3
+
+function AICP_EarlySetup()
+	print("AI Commander: early game - fast expansion")
+
+	-- more concurrent capture tasks -> quicker map control
+	aisettings_max_num_capture_tasks = 4
+
+	-- prefer victory points when picking capture targets
+	aisettings_capture_victory_point_weight = 0.6
+end
+
+function AICP_MidSetup()
+	print("AI Commander: mid game - contested map")
+
+	-- run two attack objectives at once
+	aisettings_max_num_attack_objectives = 2
+	aisettings_max_num_capture_tasks = 3
+
+	-- value player-built defences less when choosing attack targets,
+	-- so the AI doesn't get scared off fortified positions as easily
+	aisettings_defensive_structure_attack_importance = 4
+end
+
+function AICP_LateSetup()
+	print("AI Commander: late game - total war")
+
+	aisettings_max_num_attack_objectives = 3
+
+	-- remove capture-ratio restrictions: take every point on the map
+	aisettings_capture_max_territory_ratio = 1
+	aisettings_capture_max_victory_point_ratio = 1
+	aisettings_capture_max_victory_point_relative_ratio = -1
+	aisettings_capture_min_victory_points = 1
+end
+
+function AICP_PhaseRule()
+	local t = World_GetGameTime()
+
+	if g_aicp_phase == AICP_PHASE_EARLY and t >= 240 then
+		g_aicp_phase = AICP_PHASE_MID
+		AICP_MidSetup()
+	elseif g_aicp_phase == AICP_PHASE_MID and t >= 600 then
+		g_aicp_phase = AICP_PHASE_LATE
+		AICP_LateSetup()
+	end
+end
+
+function InitializeAIPersonality()
+	print("AI Commander personality active")
+	g_aicp_phase = AICP_PHASE_EARLY
+	AICP_EarlySetup()
+	TimeRule_AddInterval(AICP_PhaseRule, 1, 0)
+end
+
+InitializeSkirmishAI()
+InitializeAIPersonality()
