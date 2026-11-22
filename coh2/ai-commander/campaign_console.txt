@@ -1,0 +1,63 @@
+-- AI Commander campaign fallback (no mod needed).
+-- Usage: launch CoH2 with -dev, start a campaign mission, press
+-- Ctrl+Shift+` to open the SCAR console, paste this whole block.
+-- It disables your commands and autopilots your army: combat squads
+-- attack-move to the nearest point you don't own, then hunt the
+-- enemy's biggest concentration. Re-paste to restart after load.
+
+g_aic_h = World_GetPlayerAt(1)
+g_aic_s = SGroup_CreateIfNotFound("aic_auto")
+g_aic_b = SGroup_CreateIfNotFound("aic_builders")
+g_aic_pts = EGroup_CreateIfNotFound("aic_pts")
+g_aic_scr = EGroup_CreateIfNotFound("aic_scr")
+
+Player_SetAllCommandAvailabilityInternal(g_aic_h, ITEM_REMOVED, "AI Commander")
+
+function AICtick()
+	SGroup_Clear(g_aic_s)
+	SGroup_Clear(g_aic_b)
+	local q = Player_GetSquads(g_aic_h)
+	if q == nil then return end
+	for k = 1, SGroup_CountSpawned(q) do
+		local sq = SGroup_GetSpawnedSquadAt(q, k)
+		local bp = Squad_GetBlueprint(sq)
+		local nm = bp and string.lower(BP_GetName(bp)) or ""
+		if string.find(nm, "engineer") or string.find(nm, "pioneer")
+			or string.find(nm, "sapper") or string.find(nm, "echelon") then
+			SGroup_Add(g_aic_b, sq)
+		else
+			SGroup_Add(g_aic_s, sq)
+		end
+	end
+	if SGroup_CountSpawned(g_aic_s) == 0 then return end
+	EGroup_Clear(g_aic_pts)
+	World_GetStrategyPoints(g_aic_pts, true)
+	local base = SGroup_GetPosition(g_aic_s)
+	local team = Player_GetTeam(g_aic_h)
+	local best, bd = nil, 1e9
+	for p = 1, EGroup_CountSpawned(g_aic_pts) do
+		local e = EGroup_GetSpawnedEntityAt(g_aic_pts, p)
+		if not Team_OwnsEntity(team, e) then
+			local d = World_DistancePointToPoint(base, Entity_GetPosition(e))
+			if d < bd then best, bd = e, d end
+		end
+	end
+	if best ~= nil then
+		EGroup_Clear(g_aic_scr)
+		EGroup_Add(g_aic_scr, best)
+		Cmd_AttackMoveThenCapture(g_aic_s, g_aic_scr, false)
+		if SGroup_CountSpawned(g_aic_b) > 0 then
+			Cmd_MoveToThenCapture(g_aic_b, g_aic_scr, false)
+		end
+	else
+		local et = Team_GetEnemyTeam(team)
+		local c = et and Team_GetSquadConcentration(et, false, nil, nil, false, nil)
+		if c ~= nil and SGroup_CountSpawned(c) > 0 then
+			Cmd_AttackMove(g_aic_s, SGroup_GetPosition(c))
+		end
+	end
+	print("[AIC] tick")
+end
+
+Rule_AddInterval(AICtick, 15)
+print("[AIC] campaign autopilot engaged")

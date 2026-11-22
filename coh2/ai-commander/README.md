@@ -4,12 +4,28 @@
 
 ## 组成
 
-`build.ps1` 产出并部署两个 sga：
+`build.ps1` 产出并部署一个 gamemode sga（tuning/scenario 两条路实测全被白名单堵死，见下）：
 
 | sga | 部署位置 | 作用 |
 |---|---|---|
-| `AICommander.sga` | `Documents\My Games\Company of Heroes 2\mods\gamemode\` | 自定义对局 Win Condition 下拉里的「AI Commander」条目（VP+歼灭沿用原版逻辑） |
-| `AICommanderTuning.sga` | `<游戏目录>\mods\tuning\` | 全局注入：覆盖 `scar/scarutil.scar`，所有会 import ScarUtil 的模式（含**战役/故事任务**、Theater of War、任意胜利条件）都会加载同一套 AI 大脑 |
+| `AICommander.sga` | `Documents\My Games\Company of Heroes 2\mods\gamemode\` | 自定义对局 Win Condition 下拉里的「AI Commander」条目（VP+歼灭沿用原版逻辑）。gamemode 包只允许 `scar\winconditions\` 下的 .scar，所以构建时 aic_lib 会被**内联**进 ai_commander.scar |
+
+## mod 白名单实测结论（2026-11-22，warnings.log 逐条验证）
+
+| 通道 | 结果 |
+|---|---|
+| `mods\gamemode` (Documents) | `.win` + `scar\winconditions\*.scar` + `ai\personality\*.ai` **允许**——mod 唯一可用通道 |
+| `mods\tuning` (Documents) | `scarutil.scar`/`aic_lib.scar` → "not permitted"，scar 全拒，只剩 attrib |
+| `mods\tuning` (游戏目录) | 必须 Relic 签名（"not signed"），私钥不在社区 |
+| `mods\scenarios` (Documents) | `scenarios\sp`、`.scar`、`.info`、`.sgb`、`.events` **全拒**（连地图二进制都不让，工坊地图大概走订阅通道） |
+| 重打包官方 sga | "Archive is corrupt! Skipping"——官方档案有完整性校验，改不得 |
+
+**结论：SCAR 注入只存在于 wincondition 包里，战役任务无法通过任何 mod 通道加载自定义 scar。**
+
+### 战役的替代方案
+
+- **`campaign_console.txt`**：`-dev` 进战役任务 → `Ctrl+Shift+\`` 开 SCAR 控制台 → 整块粘贴 → 立即接管（observe_auto 精简版，重进任务/读档后需重粘）。
+- 战役里的 AI 队友（如 m01 的 player3）由任务脚本自己驱动，不受影响。
 
 ## 行为
 
@@ -36,15 +52,15 @@ SCAR print → warnings.log → coh2/bridge/coh2_bridge.py tail
 
 ## 使用
 
-1. `powershell -File build.ps1`（构建+部署两件+建 warnings.ini）。
+1. `powershell -File build.ps1`（构建+部署+建 warnings.ini）。
 2. Steam 启动选项加 `-dev`（否则 warnings.log 可能不写）。
-3. 自定义对局：Win Condition 任选（AI Commander 或原版均可，tuning 包全局生效），对面放 AI 敌人。
-4. 战役：直接进任务，mod 自动接管（observe_auto）。
-5. **注意**：装了 tuning 包后对局里你不能操作单位——打人/联机前先删掉 `<游戏>\mods\tuning\AICommanderTuning.sga`。
+3. 自定义对局：Win Condition 选 **AI Commander**，对面放 AI 敌人，**最好再放一个 AI 队友**（observe_transfer 才有移交对象）。
+4. **注意**：选了 AI Commander 后你不能操作单位——想自己玩选别的胜利条件即可，互不干扰。
+5. 战役：`campaign_console.txt` 控制台粘贴方案（见上）。
 
 ## 已知不确定点（需游戏内验证）
 
 - `GE_Ping` 回调参数布局官方无文档，按 scartype 防御式解析；不灵就 print 参数类型调。
-- `mods\tuning` sga 是否稳定 shadow `scar/scarutil.scar`：若战役里 `[AIC] hello` 没进 warnings.log，说明没挂上，要另找注入路径。
 - `Player_SetAllCommandAvailabilityInternal` 的 reason 参数是 LocString，传普通 string 若不生效换 `Loc()`。
 - 移交全部实体给 AI 队友后，AI 能否使用接管来的建筑生产——引擎行为，待实测。
+- 战役控制台粘贴：不确定控制台是否接受多行整块粘贴；不行就逐行。

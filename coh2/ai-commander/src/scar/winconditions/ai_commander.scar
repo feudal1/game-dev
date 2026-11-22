@@ -9,6 +9,9 @@
 
 import("ScarUtil.scar")
 import("WinConditions/VictoryPointPlusAnnihilate.scar")
-import("aic_lib.scar")
+
+-- Gamemode packs only permit scar files under scar\winconditions\,
+-- so build.ps1 inlines aic_lib.scar in place of the marker below.
+--[[AIC_LIB_INLINE]]
 
 Scar_AddInit(AICmd_Enable)

@@ -14,3 +14,7 @@ __pycache__/
 coh2/_vanilla/
 coh2/**/*.sga
 coh2/**/*.sga.list
+
+coh2/ai-commander/.gen/
+
+coh2/_campaign/
